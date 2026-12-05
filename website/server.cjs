@@ -6,6 +6,7 @@ const http = require("node:http");
 const path = require("node:path");
 const { pathToFileURL } = require("node:url");
 const { outputDirectory } = require("./build.cjs");
+const { getSupabaseConfig } = require("../scripts/supabase-config.cjs");
 
 const CONTENT_TYPES = new Map([
   [".html", "text/html; charset=utf-8"],
@@ -15,18 +16,22 @@ const CONTENT_TYPES = new Map([
   [".webmanifest", "application/manifest+json"],
 ]);
 
-const SECURITY_HEADERS = {
+function securityHeaders() {
+  const { url } = getSupabaseConfig();
+  return {
   "Cache-Control": "no-cache",
-  "Content-Security-Policy": "default-src 'self'; connect-src 'self'; img-src 'self' data: blob:; media-src 'self' blob:; style-src 'self'; script-src 'self'; font-src 'self'; object-src 'none'; base-uri 'self'; frame-ancestors 'none'",
+  "Content-Security-Policy": `default-src 'self'; connect-src 'self'${url ? ` ${url}` : ""}; img-src 'self' data: blob:; media-src 'self' blob:; style-src 'self'; script-src 'self'; font-src 'self'; object-src 'none'; base-uri 'self'; frame-ancestors 'none'`,
   "X-Content-Type-Options": "nosniff",
   "Referrer-Policy": "no-referrer",
   "Cross-Origin-Resource-Policy": "same-origin",
-};
+  };
+}
 
 function createServer() {
+  const headers = securityHeaders();
   return http.createServer((request, response) => {
     if (request.method !== "GET" && request.method !== "HEAD") {
-      response.writeHead(405, { Allow: "GET, HEAD", ...SECURITY_HEADERS });
+      response.writeHead(405, { Allow: "GET, HEAD", ...headers });
       response.end();
       return;
     }
@@ -36,7 +41,7 @@ function createServer() {
       const pathname = new URL(request.url, "http://127.0.0.1").pathname;
       relativePath = decodeURIComponent(pathname).replace(/^\/+/, "");
     } catch (error) {
-      response.writeHead(400, SECURITY_HEADERS);
+      response.writeHead(400, headers);
       response.end("Bad request");
       return;
     }
@@ -46,20 +51,20 @@ function createServer() {
     const root = path.resolve(outputDirectory);
     const filePath = path.resolve(root, relativePath);
     if (!filePath.startsWith(`${root}${path.sep}`)) {
-      response.writeHead(404, SECURITY_HEADERS);
+      response.writeHead(404, headers);
       response.end("Not found");
       return;
     }
 
     fs.stat(filePath, (error, stat) => {
       if (error || !stat.isFile()) {
-        response.writeHead(404, SECURITY_HEADERS);
+        response.writeHead(404, headers);
         response.end("Not found");
         return;
       }
 
       response.writeHead(200, {
-        ...SECURITY_HEADERS,
+        ...headers,
         "Content-Type": CONTENT_TYPES.get(path.extname(filePath)) || "application/octet-stream",
         "Content-Length": stat.size,
       });
@@ -70,7 +75,7 @@ function createServer() {
       const stream = fs.createReadStream(filePath);
       stream.on("error", (streamError) => {
         console.error(`Couldn't serve ${relativePath}:`, streamError.message);
-        if (!response.headersSent) response.writeHead(500, SECURITY_HEADERS);
+        if (!response.headersSent) response.writeHead(500, headers);
         response.destroy();
       });
       stream.pipe(response);

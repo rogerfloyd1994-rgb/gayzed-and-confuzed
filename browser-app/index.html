@@ -129,6 +129,15 @@
                 <video id="preview" playsinline muted controls hidden></video>
                 <div id="region-layer" class="region-layer" hidden aria-label="Motion detection regions"></div>
                 <div id="live-badge" class="live-badge" hidden><span></span> LIVE MONITORING</div>
+                <div id="camera-grid" class="camera-grid" hidden aria-live="polite"></div>
+              </div>
+              <div id="camera-controls" class="camera-controls" hidden>
+                <label for="camera-device">Add another camera</label>
+                <div>
+                  <select id="camera-device" aria-label="Select another camera"></select>
+                  <button id="add-camera" class="button button-quiet" type="button">Add camera</button>
+                </div>
+                <small>Each camera records locally. Available streams depend on your device and browser.</small>
               </div>
               <section class="monitor-settings" aria-label="Monitoring settings">
                 <div class="setting-heading">
@@ -200,7 +209,7 @@
               <div class="backup-controls">
                 <div>
                   <strong>Online or offline</strong>
-                  <small>Export report details to a cloud drive you choose; clips stay local. Keep backup files private.</small>
+                  <small>Report details sync only after you sign in; videos and clips stay on this device.</small>
                 </div>
                 <div class="backup-actions">
                   <button id="export-backup" class="button button-quiet" type="button">Export reports</button>
@@ -208,6 +217,33 @@
                 </div>
                 <input id="backup-input" type="file" accept="application/json,.json" hidden>
               </div>
+              <section class="cloud-sync" aria-label="Cloud report sync">
+                <div>
+                  <strong>Sync reports across devices</strong>
+                  <small id="cloud-sync-status">Cloud sync is not configured. Reports remain local.</small>
+                </div>
+                <form id="cloud-auth-form" class="cloud-auth-form" hidden>
+                  <label>
+                    <span>Email</span>
+                    <input id="cloud-email" type="email" autocomplete="email" required maxlength="254">
+                  </label>
+                  <label>
+                    <span>Password</span>
+                    <input id="cloud-password" type="password" autocomplete="current-password" required minlength="8" maxlength="128">
+                  </label>
+                  <div class="cloud-auth-actions">
+                    <button class="button button-quiet" type="submit">Sign in</button>
+                    <button id="cloud-sign-up" class="text-button" type="button">Create account</button>
+                  </div>
+                </form>
+                <div id="cloud-account" class="cloud-account" hidden>
+                  <span id="cloud-user"></span>
+                  <div>
+                    <button id="sync-now" class="button button-quiet" type="button">Sync reports</button>
+                    <button id="cloud-sign-out" class="text-button" type="button">Sign out</button>
+                  </div>
+                </div>
+              </section>
               <div id="category-filters" class="filter-tabs" role="group" aria-label="Filter results">
                 <button class="filter-tab active" data-filter="All">All <span id="filter-all-count">0</span></button>
                 <button class="filter-tab" data-filter="People">People</button>
@@ -229,7 +265,7 @@
 
           <footer class="page-footer">
             <span>Designed for your peace of mind.</span>
-            <span class="footer-local"><span class="online-dot"></span> No automatic uploads. Your videos stay on this device.</span>
+            <span class="footer-local"><span class="online-dot"></span> Report sync is account-based; recordings stay on this device.</span>
           </footer>
         </section>
       </main>
@@ -237,6 +273,7 @@
 
     <input id="video-input" type="file" accept="video/*,image/*,.mp4,.mov,.webm,.mkv,.avi" multiple hidden>
     <div id="toast" class="toast" role="status" aria-live="polite"></div>
+    <script src="./supabase-config.js" defer></script>
     <script src="./app.js" defer></script>
   </body>
 </html>
