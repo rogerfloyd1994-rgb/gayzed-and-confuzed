@@ -228,6 +228,16 @@ h1 { margin: 10px 0 6px; color: #29263e; font-size: clamp(29px, 3.3vw, 39px); fo
 
 .media-stage { position: relative; display: grid; min-height: 183px; overflow: hidden; margin-top: 13px; border: 1px solid #eeedf3; border-radius: 9px; background: radial-gradient(ellipse at 52% 135%, #f0edff 0, #faf9ff 43%, #fafbfc 80%); place-items: center; }
 .media-stage > video { display: block; width: 100%; max-height: 370px; aspect-ratio: 16 / 9; background: #14131c; object-fit: contain; }
+.camera-controls { display: grid; gap: 5px; margin-top: 10px; color: #49465d; font-size: 9px; font-weight: 620; }
+.camera-controls > div { display: flex; gap: 6px; }
+.camera-controls select { min-width: 0; flex: 1; padding: 6px 7px; border: 1px solid #e8e6ef; border-radius: 5px; background: #fff; color: #49465d; font-size: 9px; }
+.camera-controls small { color: #9291a0; font-size: 8px; line-height: 1.5; }
+.camera-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 220px), 1fr)); gap: 8px; margin-top: 10px; }
+.camera-card { min-width: 0; overflow: hidden; border: 1px solid #eeedf3; border-radius: 8px; background: #fbfbfd; }
+.camera-card video { display: block; width: 100%; aspect-ratio: 16 / 9; background: #14131c; object-fit: contain; }
+.camera-card-footer { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 7px; }
+.camera-card-footer span { overflow: hidden; color: #777586; font-size: 8px; text-overflow: ellipsis; white-space: nowrap; }
+.camera-card-footer button { flex: none; }
 .region-layer { position: absolute; z-index: 2; inset: 0; pointer-events: none; }
 .detection-region { position: absolute; min-width: 8%; min-height: 8%; border: 2px solid #defa73; background: rgb(222 250 115 / 8%); pointer-events: auto; touch-action: none; }
 .detection-region.region-disabled { border-style: dashed; opacity: .48; }
@@ -287,6 +297,18 @@ h1 { margin: 10px 0 6px; color: #29263e; font-size: clamp(29px, 3.3vw, 39px); fo
 .backup-controls small { max-width: 260px; color: #89899a; font-size: 8px; line-height: 1.5; }
 .backup-actions { display: flex; flex: none; gap: 6px; }
 .backup-actions .button { padding: 7px 8px; font-size: 8px; }
+.cloud-sync { display: grid; gap: 10px; margin-top: 8px; padding: 11px; border: 1px solid #eeedf4; border-radius: 8px; background: #fbfaff; }
+.cloud-sync > div:first-child { display: grid; gap: 4px; }
+.cloud-sync strong { color: #49465d; font-size: 9px; }
+.cloud-sync small { color: #89899a; font-size: 8px; line-height: 1.5; }
+.cloud-auth-form { display: flex; align-items: flex-end; flex-wrap: wrap; gap: 8px; }
+.cloud-auth-form label { display: grid; flex: 1 1 130px; gap: 4px; color: #737387; font-size: 8px; }
+.cloud-auth-form input { width: 100%; min-width: 0; min-height: 30px; padding: 5px 7px; border: 1px solid #e6e3ef; border-radius: 5px; background: #fff; color: #49465d; font: inherit; }
+.cloud-auth-actions, .cloud-account, .cloud-account > div { display: flex; align-items: center; gap: 8px; }
+.cloud-account { justify-content: space-between; flex-wrap: wrap; color: #737387; font-size: 8px; }
+.cloud-auth-actions .button, .cloud-account .button { padding: 7px 8px; font-size: 8px; }
+.text-button { padding: 5px 0; border: 0; background: transparent; color: #7264d4; font: inherit; font-size: 8px; cursor: pointer; }
+.text-button:hover { text-decoration: underline; }
 .filter-tabs { display: flex; align-items: center; gap: 4px; margin-top: 15px; padding-bottom: 11px; border-bottom: 1px solid #f0eff4; }
 .filter-tab {
   display: inline-flex;
@@ -381,6 +403,8 @@ h1 { margin: 10px 0 6px; color: #29263e; font-size: clamp(29px, 3.3vw, 39px); fo
   .local-status { font-size: 9px; }
   .backup-controls { align-items: flex-start; flex-direction: column; }
   .backup-actions { flex-wrap: wrap; }
+  .cloud-auth-form { align-items: stretch; flex-direction: column; }
+  .cloud-account { align-items: flex-start; flex-direction: column; }
   .topbar-actions { gap: 8px; }
   .category-picker { display: none; }
   .page-body { padding: 23px 15px 18px; }

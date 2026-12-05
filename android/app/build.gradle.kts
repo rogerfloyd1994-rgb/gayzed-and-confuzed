@@ -1,6 +1,41 @@
+import java.net.URI
+import java.util.Base64
+
 plugins {
     id("com.android.application")
     id("org.jetbrains.kotlin.android")
+}
+
+fun buildConfigString(value: String): String =
+    "\"${value.replace("\\", "\\\\").replace("\"", "\\\"")}\""
+
+val supabaseUrl = providers.gradleProperty("SUPABASE_URL")
+    .orElse(providers.environmentVariable("SUPABASE_URL"))
+    .getOrElse("")
+    .trim()
+val supabaseAnonKey = providers.gradleProperty("SUPABASE_ANON_KEY")
+    .orElse(providers.environmentVariable("SUPABASE_ANON_KEY"))
+    .getOrElse("")
+    .trim()
+val supabaseUrlIsValid = runCatching {
+    val endpoint = URI(supabaseUrl)
+    endpoint.scheme == "https" && !endpoint.host.isNullOrBlank() &&
+        endpoint.userInfo == null && endpoint.path.orEmpty() in listOf("", "/") &&
+        endpoint.query == null && endpoint.fragment == null
+}.getOrDefault(false)
+val supabaseKeyPayload = supabaseAnonKey.split(".").getOrNull(1)?.let { encoded ->
+    runCatching {
+        String(Base64.getUrlDecoder().decode(encoded), Charsets.UTF_8)
+    }.getOrNull()
+}.orEmpty()
+require((supabaseUrl.isEmpty() && supabaseAnonKey.isEmpty()) ||
+    (supabaseUrl.isNotEmpty() && supabaseAnonKey.isNotEmpty())) {
+    "Set both SUPABASE_URL and SUPABASE_ANON_KEY, or leave both unset."
+}
+require(supabaseUrl.isEmpty() ||
+    (supabaseUrlIsValid && !supabaseAnonKey.startsWith("sb_secret_") &&
+        !supabaseKeyPayload.contains(Regex("\"role\"\\s*:\\s*\"service_role\"")))) {
+    "Android cloud sync requires an HTTPS Supabase origin and a public anon/publishable key."
 }
 
 android {
@@ -11,8 +46,10 @@ android {
         applicationId = "com.motionorganizer"
         minSdk = 26
         targetSdk = 36
-        versionCode = 4
-        versionName = "1.3"
+        versionCode = 5
+        versionName = "1.4"
+        buildConfigField("String", "SUPABASE_URL", buildConfigString(supabaseUrl))
+        buildConfigField("String", "SUPABASE_ANON_KEY", buildConfigString(supabaseAnonKey))
     }
 
     compileOptions {
@@ -22,6 +59,10 @@ android {
 
     kotlinOptions {
         jvmTarget = "17"
+    }
+
+    buildFeatures {
+        buildConfig = true
     }
 }
 
