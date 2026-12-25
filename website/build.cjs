@@ -2,6 +2,7 @@
 
 const fs = require("node:fs");
 const path = require("node:path");
+const { writeSupabaseConfig } = require("../scripts/supabase-config.cjs");
 
 const websiteDirectory = __dirname;
 const repositoryDirectory = path.resolve(websiteDirectory, "..");
@@ -16,6 +17,7 @@ const browserFiles = [
   "manifest.webmanifest",
   "icon.svg",
   "sw.js",
+  "supabase-config.js",
 ];
 
 function copyRequiredFiles(sourceDirectory, destinationDirectory, fileNames) {
@@ -32,7 +34,9 @@ function copyRequiredFiles(sourceDirectory, destinationDirectory, fileNames) {
 function build() {
   fs.mkdirSync(outputDirectory, { recursive: true });
   copyRequiredFiles(websiteDirectory, outputDirectory, landingFiles);
-  copyRequiredFiles(browserSourceDirectory, path.join(outputDirectory, "app"), browserFiles);
+  const browserOutputDirectory = path.join(outputDirectory, "app");
+  copyRequiredFiles(browserSourceDirectory, browserOutputDirectory, browserFiles);
+  writeSupabaseConfig(path.join(browserOutputDirectory, "supabase-config.js"));
 
   const landing = fs.readFileSync(path.join(outputDirectory, "index.html"), "utf8");
   const browserApp = fs.readFileSync(path.join(outputDirectory, "app", "index.html"), "utf8");

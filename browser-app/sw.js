@@ -1,6 +1,6 @@
 "use strict";
 
-const CACHE = "motion-organizer-shell-v3";
+const CACHE = "motion-organizer-shell-v5";
 const APP_FILES = [
   "./",
   "./index.html",
@@ -8,6 +8,7 @@ const APP_FILES = [
   "./app.js",
   "./manifest.webmanifest",
   "./icon.svg",
+  "./supabase-config.js",
 ];
 
 self.addEventListener("install", (event) => {

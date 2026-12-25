@@ -11,6 +11,8 @@ import android.graphics.Rect
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.media.MediaMetadataRetriever
+import android.net.ConnectivityManager
+import android.net.Network
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
@@ -22,6 +24,8 @@ import android.util.Size
 import android.view.View
 import android.widget.Button
 import android.widget.CheckBox
+import android.widget.EditText
+import android.text.InputType
 import android.widget.LinearLayout
 import android.widget.ProgressBar
 import android.widget.ScrollView
@@ -67,12 +71,16 @@ import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 import java.io.File
 import java.io.ByteArrayOutputStream
+import java.net.HttpURLConnection
+import java.net.URL
 import kotlin.math.abs
 import java.util.UUID
 
 private const val TAG = "MotionOrganizer"
 private const val PREFS_NAME = "motion_organizer"
 private const val RESULTS_KEY = "results"
+private const val TOMBSTONES_KEY = "sync_tombstones"
+private const val DEVICE_ID_KEY = "sync_device_id"
 private const val MAX_RESULTS = 100
 
 private data class AnalysisResult(
@@ -83,7 +91,24 @@ private data class AnalysisResult(
     val motionSamples: Int,
     val report: String = "",
     val backupId: String? = null,
+    val syncId: String? = backupId,
+    val deviceId: String? = null,
+    val updatedAt: Long = timestamp,
+    val syncState: String = "pending",
+    val deletedAt: Long? = null,
+    val source: String = "camera",
+    val regions: List<String> = emptyList(),
 )
+
+private data class CloudSession(
+    val accessToken: String,
+    val refreshToken: String,
+    val userId: String,
+    val email: String,
+    val expiresAt: Long,
+)
+
+private class CloudRequestException(val statusCode: Int, message: String) : IllegalStateException(message)
 
 @ExperimentalGetImage
 class MainActivity : androidx.activity.ComponentActivity() {
@@ -111,6 +136,15 @@ class MainActivity : androidx.activity.ComponentActivity() {
     private var motionNotificationsEnabled = false
     private var motionAlertsToggle: CheckBox? = null
     private var eventRecordingEnabled = false
+    @Volatile
+    private var cloudSession: CloudSession? = null
+    private var cloudSyncInProgress = false
+    private var cloudSyncQueued = false
+    private val reportStorageLock = Any()
+    private var cloudStatusView: TextView? = null
+    private var cloudEmailInput: EditText? = null
+    private var cloudPasswordInput: EditText? = null
+    private var networkCallback: ConnectivityManager.NetworkCallback? = null
 
     private val videoPicker = registerForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { uris ->
         if (uris.isNotEmpty()) analyzeVideos(uris)
@@ -139,6 +173,7 @@ class MainActivity : androidx.activity.ComponentActivity() {
                 null,
                 1,
                 "Movement detected, but the app couldn't create a folder for the video clip.",
+                source = "camera-recording",
             ))
             showToast("Couldn't create a folder for the motion clip.")
             return
@@ -162,6 +197,7 @@ class MainActivity : androidx.activity.ComponentActivity() {
                                 null,
                                 1,
                                 "Movement was detected, but video recording failed. No clip was saved.",
+                                source = "camera-recording",
                             ))
                             showToast("Motion was detected, but the clip couldn't be saved.")
                         } else {
@@ -173,6 +209,7 @@ class MainActivity : androidx.activity.ComponentActivity() {
                                 Uri.fromFile(file).toString(),
                                 1,
                                 "Recorded on this device for ${durationSeconds} seconds. Recording starts after motion is detected and stops after 5 seconds of quiet or 60 seconds.",
+                                source = "camera-recording",
                             )
                             if (saveResult(result)) {
                                 pruneOldRecordings()
@@ -236,10 +273,16 @@ class MainActivity : androidx.activity.ComponentActivity() {
                 return@forEach
             }
             val results = loadResults().map { result ->
-                if (result.uri == oldUri) result.copy(uri = null, report = "${result.report} The clip was removed to limit local storage.")
+                if (result.uri == oldUri) result.copy(
+                    uri = null,
+                    report = "${result.report} The clip was removed to limit local storage.",
+                    updatedAt = maxOf(System.currentTimeMillis(), result.updatedAt + 1L),
+                    syncState = "pending",
+                )
                 else result
             }
             if (!persistResults(results)) Log.e(TAG, "Could not update a report after removing an old clip.")
+            else queueCloudSync()
         }
     }
 
@@ -294,6 +337,7 @@ class MainActivity : androidx.activity.ComponentActivity() {
     }
 
     override fun onDestroy() {
+        unregisterNetworkCallback()
         stopLiveCamera()
         cameraExecutor.shutdown()
         imageLabeler.close()
@@ -301,6 +345,7 @@ class MainActivity : androidx.activity.ComponentActivity() {
     }
 
     override fun onStop() {
+        unregisterNetworkCallback()
         if (isShowingLiveMonitor) {
             stopLiveCamera()
             showDashboard()
@@ -308,10 +353,39 @@ class MainActivity : androidx.activity.ComponentActivity() {
         super.onStop()
     }
 
+    override fun onStart() {
+        super.onStart()
+        val manager = getSystemService(ConnectivityManager::class.java) ?: return
+        val callback = object : ConnectivityManager.NetworkCallback() {
+            override fun onAvailable(network: Network) {
+                runOnUiThread { queueCloudSync() }
+            }
+        }
+        try {
+            manager.registerDefaultNetworkCallback(callback)
+            networkCallback = callback
+        } catch (error: SecurityException) {
+            Log.e(TAG, "Network reconnect notifications are unavailable.", error)
+        }
+    }
+
+    private fun unregisterNetworkCallback() {
+        val callback = networkCallback ?: return
+        try {
+            getSystemService(ConnectivityManager::class.java)?.unregisterNetworkCallback(callback)
+        } catch (error: IllegalArgumentException) {
+            Log.w(TAG, "Network reconnect callback was already removed.", error)
+        }
+        networkCallback = null
+    }
+
     private fun showDashboard(progressMessage: String? = null) {
         isShowingLiveMonitor = false
         liveStatus = null
         analysisProgressView = null
+        cloudStatusView = null
+        cloudEmailInput = null
+        cloudPasswordInput = null
         root.removeAllViews()
         val scrollView = ScrollView(this)
         val content = LinearLayout(this).apply {
@@ -326,7 +400,7 @@ class MainActivity : androidx.activity.ComponentActivity() {
             setPadding(0, dp(8), 0, dp(6))
         })
         content.addView(text(
-            "Choose a video to analyze, or check your camera while the app is open. Results stay here unless you export a report backup.",
+            "Choose a video to analyze, or check your camera while the app is open. Reports stay local unless you enable cloud sync.",
             15,
             color(R.color.text_secondary),
         ).apply {
@@ -409,6 +483,54 @@ class MainActivity : androidx.activity.ComponentActivity() {
             importBackupPicker.launch(arrayOf("application/json", "text/json"))
         }, topMargin(4))
 
+        content.addView(text("OPTIONAL CLOUD SYNC", 12, color(R.color.text_secondary), true).apply {
+            setPadding(0, dp(22), 0, dp(4))
+        })
+        cloudStatusView = text(cloudStatusMessage(), 13, color(R.color.text_secondary)).apply {
+            setPadding(0, 0, 0, dp(8))
+            content.addView(this)
+        }
+        if (cloudConfigured()) {
+            if (cloudSession == null) {
+                cloudEmailInput = EditText(this).apply {
+                    hint = "Email"
+                    inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_EMAIL_ADDRESS
+                    setSingleLine(true)
+                }
+                cloudPasswordInput = EditText(this).apply {
+                    hint = "Password"
+                    inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
+                    setSingleLine(true)
+                }
+                content.addView(cloudEmailInput, topMargin(4))
+                content.addView(cloudPasswordInput, topMargin(4))
+                content.addView(button("Sign in") { authenticateCloudUser(createAccount = false) }, topMargin(4))
+                content.addView(button("Create account", secondary = true) {
+                    authenticateCloudUser(createAccount = true)
+                }, topMargin(4))
+            } else {
+                content.addView(button("Sync reports now") {
+                    lifecycleScope.launch { runCloudSync(showErrors = true) }
+                }, topMargin(4))
+                content.addView(button("Sign out", secondary = true) {
+                    lifecycleScope.launch {
+                        try {
+                            withContext(Dispatchers.IO) {
+                                val token = cloudAccessToken()
+                                supabaseRequest("/auth/v1/logout", "POST", token)
+                            }
+                        } catch (error: Exception) {
+                            Log.w(TAG, "Could not revoke the cloud session remotely.", error)
+                        } finally {
+                            cloudSession = null
+                            showDashboard()
+                            showToast("Signed out. Reports remain saved on this device.")
+                        }
+                    }
+                }, topMargin(4))
+            }
+        }
+
         if (progressMessage != null) {
             val progress = card()
             progress.addView(ProgressBar(this).apply { isIndeterminate = true })
@@ -464,6 +586,325 @@ class MainActivity : androidx.activity.ComponentActivity() {
             cameraPermission.launch(Manifest.permission.CAMERA)
         }
     }
+
+    private fun cloudConfigured(): Boolean =
+        BuildConfig.SUPABASE_URL.startsWith("https://") &&
+            BuildConfig.SUPABASE_ANON_KEY.isNotBlank() &&
+            !BuildConfig.SUPABASE_ANON_KEY.startsWith("sb_secret_")
+
+    private fun cloudStatusMessage(): String = when {
+        !cloudConfigured() -> "Cloud sync is not configured in this build. Reports stay on this device."
+        cloudSession == null -> "Sign in to sync report details. Videos and clips stay on this device."
+        else -> "Signed in as ${cloudSession?.email}. Report details sync when online; recordings stay local."
+    }
+
+    private fun updateCloudStatus(message: String? = null) {
+        cloudStatusView?.text = message ?: cloudStatusMessage()
+    }
+
+    private fun authenticateCloudUser(createAccount: Boolean) {
+        val email = cloudEmailInput?.text?.toString()?.trim().orEmpty()
+        val password = cloudPasswordInput?.text?.toString().orEmpty()
+        if (email.isBlank() || password.length < 8) {
+            showToast("Enter a valid email and a password of at least 8 characters.")
+            return
+        }
+        val path = if (createAccount) "/auth/v1/signup" else "/auth/v1/token?grant_type=password"
+        lifecycleScope.launch {
+            try {
+                val response = withContext(Dispatchers.IO) {
+                    supabaseRequest(path, "POST", body = JSONObject()
+                        .put("email", email)
+                        .put("password", password)) as? JSONObject
+                        ?: throw IllegalStateException("The sync service returned an invalid sign-in response.")
+                }
+                val user = response.optJSONObject("user")
+                val accessToken = response.optString("access_token")
+                val refreshToken = response.optString("refresh_token")
+                if (accessToken.isBlank() || user?.optString("id").isNullOrBlank()) {
+                    showToast("Account created. Confirm your email, then sign in.")
+                    return@launch
+                }
+                cloudSession = CloudSession(
+                    accessToken = accessToken,
+                    refreshToken = refreshToken,
+                    userId = user!!.getString("id"),
+                    email = user.optString("email", email),
+                    expiresAt = System.currentTimeMillis() + response.optLong("expires_in", 3600L) * 1_000L,
+                )
+                cloudPasswordInput?.text?.clear()
+                showDashboard()
+                queueCloudSync()
+                showToast(if (createAccount) "Account created and signed in." else "Signed in. Syncing reports.")
+            } catch (error: Exception) {
+                Log.e(TAG, "Cloud account sign-in failed.", error)
+                showToast("Couldn't ${if (createAccount) "create the account" else "sign in"}: ${error.localizedMessage ?: "unknown error"}")
+            } finally {
+                cloudPasswordInput?.text?.clear()
+            }
+        }
+    }
+
+    private fun queueCloudSync() {
+        if (!cloudConfigured() || cloudSession == null) return
+        cloudSyncQueued = true
+        if (cloudSyncInProgress) return
+        recordingHandler.postDelayed({
+            if (!cloudSyncQueued || cloudSyncInProgress || cloudSession == null) return@postDelayed
+            cloudSyncQueued = false
+            lifecycleScope.launch { runCloudSync(showErrors = true) }
+        }, 500L)
+    }
+
+    private suspend fun runCloudSync(showErrors: Boolean) {
+        if (!cloudConfigured() || cloudSession == null) {
+            updateCloudStatus()
+            return
+        }
+        if (cloudSyncInProgress) {
+            cloudSyncQueued = true
+            return
+        }
+        cloudSyncInProgress = true
+        updateCloudStatus("Syncing report details. Videos and clips stay on this device.")
+        var completed = false
+        try {
+            withContext(Dispatchers.IO) {
+                val accessToken = cloudAccessToken()
+                val remote = fetchCloudReports(accessToken)
+                val remoteById = remote.associateBy { it.optString("sync_id") }
+                val pending = synchronized(reportStorageLock) {
+                    val merged = loadSyncRecords().associateBy { it.syncId.orEmpty() }.toMutableMap()
+                    for (row in remote) {
+                        val syncId = row.optString("sync_id")
+                        if (syncId.isBlank()) throw IllegalStateException("A cloud report is missing its sync ID.")
+                        val remoteRecord = eventFromCloud(row)
+                        val current = merged[syncId]
+                        if (current == null || compareReportVersions(remoteRecord, current) > 0) {
+                            merged[syncId] = if (remoteRecord.deletedAt == null && current?.uri != null) {
+                                remoteRecord.copy(uri = current.uri)
+                            } else remoteRecord
+                        }
+                    }
+
+                    val active = merged.values.filter { it.deletedAt == null }
+                        .sortedByDescending { it.timestamp }
+                    val evicted = active.drop(MAX_RESULTS).map { old ->
+                        val deletedAt = System.currentTimeMillis()
+                        old.copy(
+                            uri = null,
+                            deletedAt = deletedAt,
+                            updatedAt = maxOf(deletedAt, old.updatedAt + 1L),
+                            syncState = "pending",
+                        )
+                    }
+                    evicted.forEach { merged[it.syncId.orEmpty()] = it }
+                    val tombstones = merged.values.filter { it.deletedAt != null }
+                        .sortedByDescending { it.updatedAt }
+                    if (!persistResults(active.take(MAX_RESULTS))) {
+                        throw IllegalStateException("Could not save synced reports on this device.")
+                    }
+                    if (!persistTombstones(tombstones)) {
+                        throw IllegalStateException("Could not save synced deletions on this device.")
+                    }
+
+                    merged.values.filter { record ->
+                        record.syncId?.let { syncId ->
+                            val cloudRecord = remoteById[syncId]
+                            cloudRecord == null ||
+                                (record.syncState == "pending" && compareLocalToRemote(record, cloudRecord) >= 0)
+                        } == true
+                    }
+                }
+                for (chunk in pending.chunked(100)) {
+                    val payload = JSONArray()
+                    chunk.forEach { payload.put(cloudRowFromEvent(it)) }
+                    supabaseRequest(
+                        "/rest/v1/motion_reports?on_conflict=user_id%2Csync_id",
+                        "POST",
+                        accessToken,
+                        payload,
+                        mapOf("Prefer" to "resolution=merge-duplicates,return=minimal"),
+                    )
+                }
+                if (pending.isNotEmpty()) {
+                    synchronized(reportStorageLock) {
+                        val uploadedVersions = pending.associate { it.syncId to it.updatedAt }
+                        persistResults(loadResults().map { result ->
+                            if (uploadedVersions[result.syncId] == result.updatedAt) {
+                                result.copy(syncState = "synced")
+                            } else result
+                        })
+                        persistTombstones(loadTombstones().map { result ->
+                            if (uploadedVersions[result.syncId] == result.updatedAt) {
+                                result.copy(syncState = "synced")
+                            } else result
+                        })
+                    }
+                }
+            }
+            completed = true
+            updateCloudStatus("Reports synced. Videos and clips stay on this device.")
+            if (!isShowingLiveMonitor && !isAnalyzingVideo) showDashboard()
+        } catch (error: Exception) {
+            Log.e(TAG, "Cloud report sync failed.", error)
+            updateCloudStatus("Sync failed. Local reports are safe; try again when online.")
+            if (showErrors) showToast("Cloud sync failed: ${error.localizedMessage ?: "unknown error"}")
+        } finally {
+            cloudSyncInProgress = false
+            if (completed && cloudSyncQueued) queueCloudSync()
+        }
+    }
+
+    private fun cloudAccessToken(): String {
+        val session = cloudSession ?: throw IllegalStateException("Sign in before syncing reports.")
+        if (session.expiresAt > System.currentTimeMillis() + 60_000L) return session.accessToken
+        if (session.refreshToken.isBlank()) {
+            cloudSession = null
+            throw IllegalStateException("Your cloud session expired. Sign in again.")
+        }
+        val response = try {
+            supabaseRequest(
+                "/auth/v1/token?grant_type=refresh_token",
+                "POST",
+                body = JSONObject().put("refresh_token", session.refreshToken),
+            ) as? JSONObject ?: throw IllegalStateException("The sync service returned an invalid refresh response.")
+        } catch (error: CloudRequestException) {
+            if (error.statusCode == 400 || error.statusCode == 401) {
+                cloudSession = null
+                throw IllegalStateException("Your cloud session expired. Sign in again.", error)
+            }
+            throw error
+        }
+        val user = response.optJSONObject("user")
+        val accessToken = response.optString("access_token")
+        val refreshToken = response.optString("refresh_token")
+        if (accessToken.isBlank() || user?.optString("id").isNullOrBlank()) {
+            cloudSession = null
+            throw IllegalStateException("Your cloud session expired. Sign in again.")
+        }
+        cloudSession = session.copy(
+            accessToken = accessToken,
+            refreshToken = refreshToken,
+            expiresAt = System.currentTimeMillis() + response.optLong("expires_in", 3600L) * 1_000L,
+        )
+        return accessToken
+    }
+
+    private fun supabaseRequest(
+        path: String,
+        method: String = "GET",
+        accessToken: String? = null,
+        body: Any? = null,
+        headers: Map<String, String> = emptyMap(),
+    ): Any? {
+        if (!cloudConfigured()) throw IllegalStateException("Cloud sync is not configured in this build.")
+        val endpoint = URL("${BuildConfig.SUPABASE_URL.trimEnd('/')}$path")
+        val connection = endpoint.openConnection() as HttpURLConnection
+        connection.requestMethod = method
+        connection.connectTimeout = 10_000
+        connection.readTimeout = 20_000
+        connection.instanceFollowRedirects = false
+        connection.setRequestProperty("apikey", BuildConfig.SUPABASE_ANON_KEY)
+        connection.setRequestProperty("Authorization", "Bearer ${accessToken ?: BuildConfig.SUPABASE_ANON_KEY}")
+        headers.forEach { (name, value) -> connection.setRequestProperty(name, value) }
+        try {
+            if (body != null) {
+                connection.doOutput = true
+                connection.setRequestProperty("Content-Type", "application/json")
+                connection.outputStream.use { it.write(body.toString().toByteArray(Charsets.UTF_8)) }
+            }
+            val status = connection.responseCode
+            val stream = if (status in 200..299) connection.inputStream else connection.errorStream
+            val text = stream?.bufferedReader(Charsets.UTF_8)?.use { it.readText() }.orEmpty()
+            if (status !in 200..299) {
+                val message = runCatching { JSONObject(text).optString("msg").ifBlank { JSONObject(text).optString("message") } }
+                    .getOrNull().orEmpty()
+                throw CloudRequestException(message = message.ifBlank { "Sync request failed ($status)." }, statusCode = status)
+            }
+            if (text.isBlank()) return null
+            return if (text.trimStart().startsWith("[")) JSONArray(text) else JSONObject(text)
+        } finally {
+            connection.disconnect()
+        }
+    }
+
+    private fun fetchCloudReports(accessToken: String): List<JSONObject> {
+        val reports = mutableListOf<JSONObject>()
+        var offset = 0
+        while (true) {
+            val rows = supabaseRequest(
+                "/rest/v1/motion_reports?select=sync_id,device_id,title,category,source,samples,regions,report,created_at,updated_at,deleted_at&order=updated_at.asc",
+                "GET",
+                accessToken,
+                headers = mapOf("Range" to "$offset-${offset + 999}", "Range-Unit" to "items"),
+            ) as? JSONArray ?: throw IllegalStateException("The sync service returned an invalid report list.")
+            for (index in 0 until rows.length()) {
+                reports.add(rows.getJSONObject(index))
+            }
+            if (rows.length() < 1_000) return reports
+            offset += 1_000
+        }
+    }
+
+    private fun compareReportVersions(first: AnalysisResult, second: AnalysisResult): Int {
+        if (first.updatedAt != second.updatedAt) return first.updatedAt.compareTo(second.updatedAt)
+        return first.deviceId.orEmpty().compareTo(second.deviceId.orEmpty())
+    }
+
+    private fun compareLocalToRemote(local: AnalysisResult, remote: JSONObject): Int {
+        val remoteTime = parseCloudTimestamp(remote.optString("updated_at"))
+        if (local.updatedAt != remoteTime) return local.updatedAt.compareTo(remoteTime)
+        return local.deviceId.orEmpty().compareTo(remote.optString("device_id"))
+    }
+
+    private fun eventFromCloud(row: JSONObject): AnalysisResult {
+        val syncId = row.optString("sync_id")
+        val createdAt = parseCloudTimestamp(row.optString("created_at"))
+        val updatedAt = parseCloudTimestamp(row.optString("updated_at"))
+        val deletedAt = row.optString("deleted_at").takeIf { it.isNotBlank() && it != "null" }
+            ?.let(::parseCloudTimestamp)
+        val regionsJson = row.optJSONArray("regions") ?: JSONArray()
+        val regions = List(regionsJson.length()) { index -> regionsJson.optString(index) }
+        return AnalysisResult(
+            title = row.optString("title", "Activity report"),
+            category = row.optString("category", "Other motion"),
+            timestamp = createdAt,
+            uri = null,
+            motionSamples = row.optInt("samples", 0).coerceIn(0, 10_000_000),
+            report = row.optString("report").take(2_000),
+            backupId = syncId,
+            syncId = syncId,
+            deviceId = row.optString("device_id"),
+            updatedAt = updatedAt,
+            syncState = "synced",
+            deletedAt = deletedAt,
+            source = row.optString("source", "camera"),
+            regions = regions,
+        )
+    }
+
+    private fun cloudRowFromEvent(event: AnalysisResult): JSONObject {
+        val session = cloudSession ?: throw IllegalStateException("Sign in before syncing reports.")
+        val syncId = event.syncId ?: event.backupId ?: throw IllegalStateException("A report is missing its sync ID.")
+        return JSONObject()
+            .put("user_id", session.userId)
+            .put("sync_id", syncId)
+            .put("device_id", event.deviceId ?: localDeviceId())
+            .put("title", event.title.take(256))
+            .put("category", event.category.take(64))
+            .put("source", event.source.take(64))
+            .put("samples", event.motionSamples.coerceIn(0, 10_000_000))
+            .put("regions", JSONArray(event.regions))
+            .put("report", event.report.take(2_000))
+            .put("created_at", java.time.Instant.ofEpochMilli(event.timestamp).toString())
+            .put("updated_at", java.time.Instant.ofEpochMilli(event.updatedAt).toString())
+            .put("deleted_at", event.deletedAt?.let { java.time.Instant.ofEpochMilli(it).toString() })
+    }
+
+    private fun parseCloudTimestamp(value: String): Long =
+        runCatching { java.time.Instant.parse(value).toEpochMilli() }
+            .getOrElse { throw IllegalStateException("The sync service returned an invalid report timestamp.") }
 
     @ExperimentalGetImage
     private fun showLiveCamera() {
@@ -601,6 +1042,7 @@ class MainActivity : androidx.activity.ComponentActivity() {
                             null,
                             1,
                             "Movement was detected in the live camera view. No video clip was saved.",
+                            source = "camera",
                         )
                         liveStatus?.text = if (saveResult(result)) "Motion saved · $category"
                         else "Motion detected · couldn't save event"
@@ -797,6 +1239,7 @@ class MainActivity : androidx.activity.ComponentActivity() {
                 uri.toString(),
                 motionSamples,
                 buildVideoReport(durationMs / 1_000L, motionSeconds),
+                source = "video",
             )
         } finally {
             retriever.release()
@@ -866,8 +1309,8 @@ class MainActivity : androidx.activity.ComponentActivity() {
         return uri.lastPathSegment?.substringAfterLast('/') ?: "Selected video"
     }
 
-    private fun loadResults(): List<AnalysisResult> {
-        val raw = getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).getString(RESULTS_KEY, "[]") ?: "[]"
+    private fun readStoredResults(key: String): List<AnalysisResult> {
+        val raw = getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).getString(key, "[]") ?: "[]"
         return try {
             val array = JSONArray(raw)
             List(array.length()) { index ->
@@ -876,10 +1319,20 @@ class MainActivity : androidx.activity.ComponentActivity() {
                     title = item.getString("title"),
                     category = item.getString("category"),
                     timestamp = item.getLong("timestamp"),
-                    uri = if (item.isNull("uri")) null else item.getString("uri"),
-                    motionSamples = item.getInt("motionSamples"),
+                    uri = if (item.isNull("uri")) null else item.optString("uri").takeIf(String::isNotBlank),
+                    motionSamples = item.optInt("motionSamples", item.optInt("samples", 0)),
                     report = item.optString("report"),
-                    backupId = if (item.isNull("backupId")) null else item.optString("backupId").takeIf(String::isNotBlank),
+                    backupId = item.optString("backupId").takeIf(String::isNotBlank),
+                    syncId = item.optString("syncId").takeIf(String::isNotBlank)
+                        ?: item.optString("backupId").takeIf(String::isNotBlank),
+                    deviceId = item.optString("deviceId").takeIf(String::isNotBlank),
+                    updatedAt = item.optLong("updatedAt", item.optLong("timestamp")),
+                    syncState = item.optString("syncState", "pending"),
+                    deletedAt = if (item.isNull("deletedAt")) null else item.optLong("deletedAt").takeIf { it > 0L },
+                    source = item.optString("source", "camera"),
+                    regions = item.optJSONArray("regions")?.let { values ->
+                        List(values.length()) { regionIndex -> values.optString(regionIndex) }
+                    } ?: emptyList(),
                 )
             }
         } catch (error: JSONException) {
@@ -889,41 +1342,117 @@ class MainActivity : androidx.activity.ComponentActivity() {
         }
     }
 
-    private fun saveResult(result: AnalysisResult): Boolean {
-        val identified = if (result.backupId.isNullOrBlank()) result.copy(backupId = UUID.randomUUID().toString()) else result
-        val results = (listOf(identified) + loadResults()).take(MAX_RESULTS)
-        return persistResults(results)
+    private fun loadResults(): List<AnalysisResult> = synchronized(reportStorageLock) {
+        readStoredResults(RESULTS_KEY).filter { it.deletedAt == null }
+            .sortedByDescending { it.timestamp }
+            .take(MAX_RESULTS)
     }
 
-    private fun persistResults(results: List<AnalysisResult>): Boolean {
-        val array = JSONArray()
-        results.forEach { item ->
-            array.put(JSONObject().apply {
-                put("title", item.title)
-                put("category", item.category)
-                put("timestamp", item.timestamp)
-                put("uri", item.uri)
-                put("motionSamples", item.motionSamples)
-                put("report", item.report)
-                put("backupId", item.backupId)
-            })
+    private fun loadTombstones(): List<AnalysisResult> = synchronized(reportStorageLock) {
+        readStoredResults(TOMBSTONES_KEY).filter { it.deletedAt != null }
+    }
+
+    private fun loadSyncRecords(): List<AnalysisResult> = synchronized(reportStorageLock) {
+        val active = loadResults().map(::withSyncIdentity)
+        val tombstones = loadTombstones().map(::withSyncIdentity)
+        if (active != loadResults() && !persistResults(active)) {
+            throw IllegalStateException("Could not prepare local reports for sync.")
         }
+        if (tombstones != loadTombstones() && !persistTombstones(tombstones)) {
+            throw IllegalStateException("Could not prepare local deletions for sync.")
+        }
+        active + tombstones
+    }
+
+    private fun withSyncIdentity(result: AnalysisResult): AnalysisResult {
+        val backupId = result.backupId?.takeIf(String::isNotBlank) ?: UUID.randomUUID().toString()
+        return result.copy(
+            backupId = backupId,
+            syncId = result.syncId?.takeIf(String::isNotBlank) ?: backupId,
+            deviceId = result.deviceId?.takeIf(String::isNotBlank) ?: localDeviceId(),
+            updatedAt = result.updatedAt.takeIf { it > 0L } ?: result.timestamp,
+        )
+    }
+
+    private fun localDeviceId(): String {
+        val preferences = getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        preferences.getString(DEVICE_ID_KEY, null)?.let { return it }
+        val id = UUID.randomUUID().toString()
+        if (!preferences.edit().putString(DEVICE_ID_KEY, id).commit()) {
+            throw IllegalStateException("Could not save this device's sync ID.")
+        }
+        return id
+    }
+
+    private fun saveResult(result: AnalysisResult): Boolean = synchronized(reportStorageLock) {
+        val identity = withSyncIdentity(result).copy(syncState = "pending", deletedAt = null)
+        val saved = persistResults((listOf(identity) + loadResults()).sortedByDescending { it.timestamp })
+        if (saved) queueCloudSync()
+        saved
+    }
+
+    private fun persistResults(results: List<AnalysisResult>): Boolean = synchronized(reportStorageLock) {
+        val normalized = results.filter { it.deletedAt == null }
+            .map(::withSyncIdentity)
+            .distinctBy { it.syncId }
+            .sortedByDescending { it.timestamp }
+        val retained = normalized.take(MAX_RESULTS)
+        val evicted = normalized.drop(MAX_RESULTS).map { old ->
+            val deletedAt = System.currentTimeMillis()
+            old.copy(
+                uri = null,
+                deletedAt = deletedAt,
+                updatedAt = maxOf(deletedAt, old.updatedAt + 1L),
+                syncState = "pending",
+            )
+        }
+        if (evicted.isNotEmpty() && !persistTombstones(loadTombstones() + evicted)) return@synchronized false
+
+        val array = JSONArray()
+        retained.forEach { item -> array.put(storedResultJson(item)) }
         val saved = getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
             .edit()
             .putString(RESULTS_KEY, array.toString())
             .commit()
-        if (!saved) {
-            Log.e(TAG, "Could not save an activity result.")
-            return false
-        }
-        return true
+        if (!saved) Log.e(TAG, "Could not save an activity result.")
+        saved
+    }
+
+    private fun persistTombstones(results: List<AnalysisResult>): Boolean = synchronized(reportStorageLock) {
+        val unique = results.filter { it.deletedAt != null }
+            .map(::withSyncIdentity)
+            .groupBy { it.syncId }
+            .mapNotNull { (_, versions) -> versions.maxByOrNull { it.updatedAt } }
+        val array = JSONArray()
+        unique.forEach { item -> array.put(storedResultJson(item)) }
+        val saved = getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .putString(TOMBSTONES_KEY, array.toString())
+            .commit()
+        if (!saved) Log.e(TAG, "Could not save report deletions for sync.")
+        saved
+    }
+
+    private fun storedResultJson(item: AnalysisResult): JSONObject = JSONObject().apply {
+        put("title", item.title)
+        put("category", item.category)
+        put("timestamp", item.timestamp)
+        put("uri", item.uri)
+        put("motionSamples", item.motionSamples)
+        put("report", item.report)
+        put("backupId", item.backupId)
+        put("syncId", item.syncId)
+        put("deviceId", item.deviceId)
+        put("updatedAt", item.updatedAt)
+        put("syncState", item.syncState)
+        put("deletedAt", item.deletedAt)
+        put("source", item.source)
+        put("regions", JSONArray(item.regions))
     }
 
     private fun exportReports(uri: Uri) {
         val current = loadResults()
-        val identified = current.map { result ->
-            if (result.backupId.isNullOrBlank()) result.copy(backupId = UUID.randomUUID().toString()) else result
-        }
+        val identified = current.map(::withSyncIdentity)
         if (identified != current && !persistResults(identified)) {
             showToast("Couldn't prepare saved reports for export.")
             return
@@ -1012,16 +1541,17 @@ class MainActivity : androidx.activity.ComponentActivity() {
                         motionSamples = samples,
                         report = event.optString("report").take(2_000),
                         backupId = backupId,
+                        source = "backup",
                     ))
                     importedIds.add(backupId)
                 }
                 val merged = (imported + existing)
                     .distinctBy { it.backupId }
                     .sortedByDescending { it.timestamp }
-                    .take(MAX_RESULTS)
                 if (!persistResults(merged)) {
                     throw IllegalStateException("The imported reports couldn't be saved on this device.")
                 }
+                queueCloudSync()
                 val retainedCount = merged.count { it.backupId in importedIds }
                 showDashboard()
                 showToast(if (retainedCount == 0) {

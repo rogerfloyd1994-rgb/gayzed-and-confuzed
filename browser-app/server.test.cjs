@@ -32,8 +32,12 @@ test("serves the browser app with the security and install headers it needs", as
   assert.match(html, /manifest\.webmanifest/);
   assert.match(html, /id="region-layer"/);
   assert.match(html, /id="recording-mode"/);
+  assert.match(html, /id="camera-device"/);
+  assert.match(html, /id="camera-grid"/);
   assert.match(html, /id="export-backup"/);
   assert.match(html, /id="import-backup"/);
+  assert.match(html, /id="cloud-auth-form"/);
+  assert.match(html, /id="sync-now"/);
   assert.match(html, /multiple hidden/);
 });
 
@@ -55,13 +59,46 @@ test("serves install metadata and the motion-analysis script", async () => {
   assert.equal(appResponse.status, 200);
   assert.match(script, /function changedRegions/);
   assert.match(script, /startEventRecording/);
+  assert.match(script, /async function addSelectedCamera/);
+  assert.match(script, /CAMERA_MOTION_CONFIRMATION_SAMPLES/);
   assert.match(script, /reportQuietPeriod/);
   assert.match(script, /async function exportReports/);
   assert.match(script, /async function importReports/);
+  assert.match(script, /async function syncCloudReports/);
   assert.match(script, /MAX_BACKUP_BYTES/);
+  assert.match(worker, /motion-organizer-shell-v5/);
   assert.equal(workerResponse.status, 200);
-  assert.match(worker, /motion-organizer-shell-v3/);
   assert.match(worker, /caches\.open/);
+});
+
+test("serves public Supabase configuration at runtime without exposing it in static files", async () => {
+  const previousUrl = process.env.SUPABASE_URL;
+  const previousKey = process.env.SUPABASE_ANON_KEY;
+  let configuredServer;
+  try {
+    process.env.SUPABASE_URL = "https://motion-organizer-test.supabase.co";
+    process.env.SUPABASE_ANON_KEY = "test-public-anon-key";
+    configuredServer = createServer();
+  } finally {
+    if (previousUrl === undefined) delete process.env.SUPABASE_URL;
+    else process.env.SUPABASE_URL = previousUrl;
+    if (previousKey === undefined) delete process.env.SUPABASE_ANON_KEY;
+    else process.env.SUPABASE_ANON_KEY = previousKey;
+  }
+
+  configuredServer.listen(0, "127.0.0.1");
+  await once(configuredServer, "listening");
+  try {
+    const response = await fetch(`http://127.0.0.1:${configuredServer.address().port}/supabase-config.js`);
+    const script = await response.text();
+    assert.equal(response.status, 200);
+    assert.match(script, /motion-organizer-test\.supabase\.co/);
+    assert.match(script, /test-public-anon-key/);
+    assert.match(response.headers.get("content-security-policy"), /motion-organizer-test\.supabase\.co/);
+  } finally {
+    configuredServer.close();
+    await once(configuredServer, "close");
+  }
 });
 
 test("does not serve paths outside the browser app", async () => {

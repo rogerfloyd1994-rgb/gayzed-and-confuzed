@@ -12,11 +12,15 @@
   const SAMPLE_INTERVAL_SECONDS = 1;
   const CAMERA_SAMPLE_MS = 280;
   const CAMERA_EVENT_GAP_MS = 5_000;
+  const CAMERA_MOTION_CONFIRMATION_SAMPLES = 2;
+  const CAMERA_MOTION_CONFIRMATION_WINDOW = 3;
+  const CAMERA_MOTION_CONFIRMATION_WINDOW_MS = 1_500;
   const REGION_LIMIT = 8;
   const BACKUP_FORMAT = "motion-organizer-reports";
   const BACKUP_VERSION = 1;
   const MAX_BACKUP_BYTES = 2 * 1024 * 1024;
   const BACKUP_DEVICE_KEY = "motion-organizer-backup-device-id";
+  const CLOUD_SESSION_KEY = "motion-organizer-supabase-session";
   const REGION_STORAGE_KEY = "motion-organizer-regions";
   const CATEGORY_STORAGE_KEY = "motion-organizer-custom-categories";
 
@@ -26,9 +30,7 @@
     results: [],
     filter: "All",
     category: "auto",
-    stream: null,
-    cameraTimer: null,
-    previousFrame: null,
+    cameras: [],
     selectedFile: null,
     selectedObjectUrl: null,
     analysisController: null,
@@ -37,9 +39,9 @@
     regions: [],
     customCategories: [],
     recordingMode: "events",
-    cameraMotion: null,
-    lastMotionAt: 0,
-    lastQuietReportAt: 0,
+    cloudSession: null,
+    cloudSyncInProgress: false,
+    cloudSyncTimer: null,
   };
 
   function collectElements() {
@@ -54,6 +56,9 @@
       "notifications-enabled", "quiet-period", "custom-category", "save-category",
       "custom-category-list", "export-backup", "import-backup", "backup-input",
       "connection-status",
+      "camera-controls", "camera-device", "add-camera", "camera-grid",
+      "cloud-sync-status", "cloud-auth-form", "cloud-email", "cloud-password",
+      "cloud-sign-up", "cloud-account", "cloud-user", "sync-now", "cloud-sign-out",
     ];
     for (const id of ids) {
       const element = document.getElementById(id);
@@ -69,13 +74,17 @@
         return;
       }
 
-      const request = indexedDB.open(DATABASE, 2);
+      const request = indexedDB.open(DATABASE, 3);
       request.onupgradeneeded = () => {
         const database = request.result;
         if (!database.objectStoreNames.contains(STORE)) {
           const store = database.createObjectStore(STORE, { keyPath: "id", autoIncrement: true });
           store.createIndex("createdAt", "createdAt");
           store.createIndex("category", "category");
+        }
+        const eventStore = request.transaction.objectStore(STORE);
+        if (!eventStore.indexNames.contains("syncId")) {
+          eventStore.createIndex("syncId", "syncId");
         }
         if (!database.objectStoreNames.contains("sources")) {
           database.createObjectStore("sources", { keyPath: "id" });
@@ -132,15 +141,354 @@
 
   function renderConnectionStatus() {
     const online = navigator.onLine;
-    elements.connection_status.textContent = online
-    ? "Online · reports stay local"
-    : "Offline · local mode";
+    elements.connection_status.textContent = !online
+      ? state.cloudSession
+        ? "Offline · changes stay here and queue for sync"
+        : "Offline · reports stay on this device"
+      : state.cloudSession
+        ? "Online · report details sync to your account"
+        : "Online · local-only until you sign in";
     elements.connection_status.parentElement.classList.toggle("offline", !online);
+    renderCloudControls();
+  }
+
+  function cloudConfig() {
+    const config = window.motionOrganizerSupabaseConfig || {};
+    if (!config.url && !config.anonKey) return null;
+    if (!config.url || !config.anonKey) {
+      throw new Error("Cloud sync configuration is incomplete. Set both Supabase values.");
+    }
+    const endpoint = new URL(config.url);
+    const localHttp = endpoint.protocol === "http:" &&
+      ["localhost", "127.0.0.1"].includes(endpoint.hostname);
+    if ((endpoint.protocol !== "https:" && !localHttp) || endpoint.origin !== config.url) {
+      throw new Error("Cloud sync requires a valid Supabase HTTPS origin.");
+    }
+    return { url: endpoint.origin, anonKey: config.anonKey };
+  }
+
+  function renderCloudControls() {
+    let configured = false;
+    let configError = "";
+    try {
+      configured = Boolean(cloudConfig());
+    } catch (error) {
+      configError = error.message;
+    }
+    const session = state.cloudSession;
+    elements.cloud_auth_form.hidden = !configured || Boolean(session);
+    elements.cloud_account.hidden = !configured || !session;
+    elements.cloud_user.textContent = session?.user?.email || "Signed in";
+    elements.sync_now.disabled = !navigator.onLine || state.cloudSyncInProgress;
+    elements.cloud_sync_status.textContent = configError ||
+      (!configured
+        ? "Cloud sync is not configured. Reports remain local."
+        : !navigator.onLine
+          ? "Offline. Changes stay on this device and will sync when you're online."
+          : session
+            ? state.cloudSyncInProgress
+              ? "Syncing report details. Videos and clips stay on this device."
+              : "Signed in. Report details sync across your devices; videos and clips stay local."
+            : "Sign in to sync report details across devices. Videos and clips stay local.");
+  }
+
+  function loadCloudSession() {
+    try {
+      const session = readStoredJson(CLOUD_SESSION_KEY, null);
+      return session?.accessToken && session?.user?.id ? session : null;
+    } catch (error) {
+      console.error("Saved cloud session could not be read.", error);
+      localStorage.removeItem(CLOUD_SESSION_KEY);
+      return null;
+    }
+  }
+
+  function storeCloudSession(response) {
+    if (!response?.access_token || !response.user?.id) {
+      throw new Error("Supabase did not return a signed-in session. Check your email confirmation settings.");
+    }
+    const session = {
+      accessToken: response.access_token,
+      refreshToken: response.refresh_token,
+      expiresAt: Date.now() + Number(response.expires_in || 3600) * 1000,
+      user: { id: response.user.id, email: response.user.email || "" },
+    };
+    saveStoredJson(CLOUD_SESSION_KEY, session);
+    state.cloudSession = session;
+    renderConnectionStatus();
+  }
+
+  function clearCloudSession() {
+    localStorage.removeItem(CLOUD_SESSION_KEY);
+    state.cloudSession = null;
+    renderConnectionStatus();
+  }
+
+  async function supabaseRequest(path, { method = "GET", body, accessToken, headers = {} } = {}) {
+    const config = cloudConfig();
+    if (!config) throw new Error("Cloud sync is not configured for this installation.");
+    const requestHeaders = {
+      apikey: config.anonKey,
+      Authorization: `Bearer ${accessToken || config.anonKey}`,
+      ...headers,
+    };
+    if (body !== undefined) requestHeaders["Content-Type"] = "application/json";
+    let response;
+    try {
+      response = await fetch(new URL(path, `${config.url}/`), {
+        method,
+        redirect: "error",
+        headers: requestHeaders,
+        body: body === undefined ? undefined : JSON.stringify(body),
+      });
+    } catch (error) {
+      throw new Error(`Couldn't reach the sync service: ${error.message}`);
+    }
+    const text = await response.text();
+    let result = null;
+    if (text) {
+      try {
+        result = JSON.parse(text);
+      } catch {
+        throw new Error(`The sync service returned an invalid response (${response.status}).`);
+      }
+    }
+    if (!response.ok) {
+      const message = result?.msg || result?.message || result?.error_description ||
+        result?.error || `Request failed (${response.status}).`;
+      const error = new Error(message);
+      error.status = response.status;
+      throw error;
+    }
+    return result;
+  }
+
+  async function cloudAccessToken() {
+    const session = state.cloudSession;
+    if (!session) throw new Error("Sign in before syncing reports.");
+    if (session.expiresAt > Date.now() + 60_000) return session.accessToken;
+    if (!session.refreshToken) {
+      clearCloudSession();
+      throw new Error("Your cloud session expired. Sign in again.");
+    }
+    try {
+      const response = await supabaseRequest("/auth/v1/token?grant_type=refresh_token", {
+        method: "POST",
+        body: { refresh_token: session.refreshToken },
+      });
+      storeCloudSession(response);
+      return state.cloudSession.accessToken;
+    } catch (error) {
+      if (error.status === 400 || error.status === 401) {
+        clearCloudSession();
+        throw new Error(`Your cloud session expired. Sign in again. (${error.message})`);
+      }
+      throw new Error(`Couldn't refresh your cloud session: ${error.message}`);
+    }
+  }
+
+  async function authenticateCloudUser(email, password, createAccount = false) {
+    const path = createAccount
+      ? "/auth/v1/signup"
+      : "/auth/v1/token?grant_type=password";
+    const response = await supabaseRequest(path, {
+      method: "POST",
+      body: { email, password },
+    });
+    if (!response?.access_token) {
+      showToast("Account created. Check your email to confirm it, then sign in.", false);
+      return;
+    }
+    storeCloudSession(response);
+    showToast(createAccount ? "Account created and signed in." : "Signed in. Syncing reports.");
+    await syncCloudReports();
+  }
+
+  function queueCloudSync() {
+    if (!state.cloudSession || !navigator.onLine || state.cloudSyncTimer !== null) return;
+    state.cloudSyncTimer = window.setTimeout(() => {
+      state.cloudSyncTimer = null;
+      syncCloudReports().catch((error) => {
+        renderCloudControls();
+        showToast(`Cloud sync failed: ${error.message}`, true);
+      });
+    }, 500);
+  }
+
+  function compareReportVersions(local, remote) {
+    const localUpdated = Number(local.updatedAt || local.createdAt);
+    const remoteUpdated = Date.parse(remote.updated_at);
+    if (localUpdated !== remoteUpdated) return localUpdated > remoteUpdated ? 1 : -1;
+    return String(local.deviceId || "").localeCompare(String(remote.device_id || ""));
+  }
+
+  function eventFromCloud(remote, existing = null) {
+    const createdAt = Date.parse(remote.created_at);
+    const updatedAt = Date.parse(remote.updated_at);
+    const deletedAt = remote.deleted_at ? Date.parse(remote.deleted_at) : null;
+    if (!Number.isFinite(createdAt) || !Number.isFinite(updatedAt) ||
+        (deletedAt !== null && !Number.isFinite(deletedAt))) {
+      throw new Error(`Cloud report ${remote.sync_id} has an invalid timestamp.`);
+    }
+    return {
+      ...(existing || {}),
+      syncId: remote.sync_id,
+      deviceId: remote.device_id,
+      title: remote.title,
+      category: remote.category,
+      source: remote.source,
+      samples: remote.samples,
+      regions: Array.isArray(remote.regions) ? remote.regions : [],
+      report: remote.report,
+      createdAt,
+      updatedAt,
+      deletedAt,
+      syncState: "synced",
+      ...(deletedAt ? { clip: undefined, thumbnail: undefined } : {}),
+    };
+  }
+
+  function mergeCloudReport(remote) {
+    return new Promise((resolve, reject) => {
+      const transaction = state.db.transaction(STORE, "readwrite");
+      const store = transaction.objectStore(STORE);
+      let merged;
+      const request = store.index("syncId").get(remote.sync_id);
+      request.onsuccess = () => {
+        const local = request.result;
+        if (!local) {
+          merged = eventFromCloud(remote);
+          store.add(merged);
+        } else if (compareReportVersions(local, remote) < 0) {
+          merged = eventFromCloud(remote, local);
+          store.put(merged);
+        } else {
+          merged = local;
+        }
+      };
+      request.onerror = () => reject(request.error || new Error("Couldn't read the local report for sync."));
+      transaction.oncomplete = () => resolve(merged);
+      transaction.onerror = () => reject(transaction.error || new Error("Couldn't merge a cloud report."));
+      transaction.onabort = () => reject(transaction.error || new Error("The cloud report merge was cancelled."));
+    });
+  }
+
+  function cloudRowFromEvent(event) {
+    return {
+      user_id: state.cloudSession.user.id,
+      sync_id: event.syncId,
+      device_id: event.deviceId || backupDeviceId(),
+      title: String(event.title || "Activity report").slice(0, 256),
+      category: String(event.category || "Other motion").slice(0, 64),
+      source: String(event.source || "camera").slice(0, 64),
+      samples: Math.max(0, Math.min(10_000_000, Math.floor(Number(event.samples) || 0))),
+      regions: Array.isArray(event.regions) ? event.regions : [],
+      report: String(event.report || "").slice(0, 2000),
+      created_at: new Date(event.createdAt).toISOString(),
+      updated_at: new Date(event.updatedAt || event.createdAt).toISOString(),
+      deleted_at: event.deletedAt ? new Date(event.deletedAt).toISOString() : null,
+    };
+  }
+
+  async function fetchCloudReports(accessToken) {
+    const reports = [];
+    for (let offset = 0; ; offset += 1000) {
+      const batch = await supabaseRequest(
+        `/rest/v1/motion_reports?select=sync_id,device_id,title,category,source,samples,regions,report,created_at,updated_at,deleted_at&order=updated_at.asc`,
+        {
+          accessToken,
+          headers: { Range: `${offset}-${offset + 999}`, "Range-Unit": "items" },
+        },
+      );
+      if (!Array.isArray(batch)) throw new Error("The sync service returned an invalid report list.");
+      reports.push(...batch);
+      if (batch.length < 1000) return reports;
+    }
+  }
+
+  async function syncCloudReports() {
+    if (state.cloudSyncInProgress) return;
+    if (!navigator.onLine) {
+      renderCloudControls();
+      return;
+    }
+    if (!state.cloudSession) throw new Error("Sign in before syncing reports.");
+    state.cloudSyncInProgress = true;
+    renderCloudControls();
+    let completed = false;
+    try {
+      const accessToken = await cloudAccessToken();
+      let localEvents = await transact("readonly", (store) => store.getAll());
+      for (const event of localEvents) {
+        if (event.syncId) continue;
+        const updated = {
+          ...event,
+          syncId: event.backupId || crypto.randomUUID(),
+          deviceId: event.deviceId || backupDeviceId(),
+          updatedAt: event.updatedAt || event.createdAt,
+          syncState: "pending",
+        };
+        await transact("readwrite", (store) => store.put(updated));
+        Object.assign(event, updated);
+      }
+      const remoteEvents = await fetchCloudReports(accessToken);
+      const remoteBySyncId = new Map(remoteEvents.map((event) => [event.sync_id, event]));
+      const toUpload = new Map();
+
+      for (const remote of remoteEvents) {
+        await mergeCloudReport(remote);
+      }
+
+      await pruneOldEvents();
+      localEvents = await transact("readonly", (store) => store.getAll());
+      for (const local of localEvents) {
+        const remote = remoteBySyncId.get(local.syncId);
+        const comparison = remote ? compareReportVersions(local, remote) : 1;
+        if (comparison > 0 || (comparison === 0 && local.syncState === "pending")) {
+          toUpload.set(local.syncId, local);
+        } else if (comparison < 0) {
+          const merged = eventFromCloud(remote, local);
+          await transact("readwrite", (store) => store.put(merged));
+          Object.assign(local, merged);
+        }
+      }
+
+      if (toUpload.size) {
+        const rows = [...toUpload.values()].map(cloudRowFromEvent);
+        await supabaseRequest(
+          "/rest/v1/motion_reports?on_conflict=user_id%2Csync_id",
+          {
+            method: "POST",
+            body: rows,
+            accessToken,
+            headers: { Prefer: "resolution=merge-duplicates,return=minimal" },
+          },
+        );
+        for (const uploaded of toUpload.values()) {
+          const current = await transact("readonly", (store) => store.get(uploaded.id));
+          if (current && current.updatedAt === uploaded.updatedAt) {
+            await transact("readwrite", (store) => store.put({ ...current, syncState: "synced" }));
+          }
+        }
+      }
+
+      saveStoredJson("motion-organizer-last-cloud-sync", Date.now());
+      await loadResults();
+      completed = true;
+    } finally {
+      state.cloudSyncInProgress = false;
+      renderCloudControls();
+      renderConnectionStatus();
+      if (completed) {
+        const remaining = await transact("readonly", (store) => store.getAll());
+        if (remaining.some((event) => event.syncState === "pending")) queueCloudSync();
+      }
+    }
   }
 
   function reportBackupEvent(event, deviceId) {
     return {
-    backupId: event.backupId || `${deviceId}:${event.id}`,
+    backupId: event.syncId || event.backupId || `${deviceId}:${event.id}`,
     title: String(event.title || "Activity report").slice(0, 256),
     category: String(event.category || "Other motion").slice(0, 64),
     timestamp: Number(event.createdAt || event.timestamp),
@@ -331,7 +679,7 @@
       row.append(enabled, name, remove);
       elements.region_list.append(row);
     }
-    elements.region_layer.hidden = state.regions.length === 0 || (!state.stream && !state.selectedFile);
+    elements.region_layer.hidden = state.regions.length === 0 || !state.selectedFile;
   }
 
   function startRegionDrag(event, regionId, resize) {
@@ -500,33 +848,47 @@
 
   async function loadResults() {
     const values = await transact("readonly", (store) => store.getAll());
-    state.results = values.sort((first, second) => second.createdAt - first.createdAt).slice(0, MAX_EVENTS);
+    state.results = values.filter((event) => !event.deletedAt)
+      .sort((first, second) => second.createdAt - first.createdAt).slice(0, MAX_EVENTS);
     renderResults();
   }
 
   async function saveEvent(event) {
-    const saved = await transact("readwrite", (store) => store.add(event));
+    const now = Date.now();
+    const record = {
+      ...event,
+      syncId: event.syncId || event.backupId || crypto.randomUUID(),
+      deviceId: event.deviceId || backupDeviceId(),
+      updatedAt: now,
+      syncState: "pending",
+    };
+    const saved = await transact("readwrite", (store) => store.add(record));
     await pruneOldEvents();
     await loadResults();
+    queueCloudSync();
     return saved;
   }
 
   async function pruneOldEvents() {
-    const all = await transact("readonly", (store) => store.getAllKeys());
-    if (all.length <= MAX_EVENTS) return;
-    const oldestFirst = [...state.results].sort((first, second) => first.createdAt - second.createdAt);
-    const removeCount = all.length - MAX_EVENTS;
-    const removeIds = oldestFirst.slice(0, removeCount).map((event) => event.id);
-    if (removeIds.length) {
-      await new Promise((resolve, reject) => {
-        const transaction = state.db.transaction(STORE, "readwrite");
-        const store = transaction.objectStore(STORE);
-        for (const id of removeIds) store.delete(id);
-        transaction.oncomplete = resolve;
-        transaction.onerror = () => reject(transaction.error || new Error("Couldn't limit saved results."));
-        transaction.onabort = () => reject(transaction.error || new Error("Couldn't limit saved results."));
-      });
+    const all = await transact("readonly", (store) => store.getAll());
+    const oldestFirst = all.filter((event) => !event.deletedAt)
+      .sort((first, second) => first.createdAt - second.createdAt);
+    const expired = oldestFirst.slice(0, Math.max(0, oldestFirst.length - MAX_EVENTS));
+    for (const event of expired) {
+      await transact("readwrite", (store) => store.put(makeEventTombstone(event)));
     }
+  }
+
+  function makeEventTombstone(event) {
+    const { clip, thumbnail, ...metadata } = event;
+    const now = Date.now();
+    return {
+      ...metadata,
+      deletedAt: now,
+      updatedAt: Math.max(now, Number(event.updatedAt || 0) + 1),
+      deviceId: event.deviceId || backupDeviceId(),
+      syncState: "pending",
+    };
   }
 
   function renderResults() {
@@ -630,8 +992,9 @@
     remove.innerHTML = '<svg viewBox="0 0 20 20" fill="none" aria-hidden="true"><path d="M4.5 6h11m-9.5 0 .7 10h6.6l.7-10M8 6V4h4v2m-2 2.5v5m-2-5v5m4-5v5"/></svg>';
     remove.addEventListener("click", async () => {
       try {
-        await transact("readwrite", (store) => store.delete(event.id));
+        await transact("readwrite", (store) => store.put(makeEventTombstone(event)));
         await loadResults();
+        queueCloudSync();
       } catch (error) {
         showToast(`Couldn't delete that event: ${error.message}`, true);
       }
@@ -691,13 +1054,20 @@
           reject(new Error("This activity entry no longer exists."));
           return;
         }
-        store.put({ ...request.result, category });
+        store.put({
+          ...request.result,
+          category,
+          updatedAt: Math.max(Date.now(), Number(request.result.updatedAt || 0) + 1),
+          deviceId: request.result.deviceId || backupDeviceId(),
+          syncState: "pending",
+        });
       };
       request.onerror = () => reject(request.error || new Error("Couldn't read the saved activity entry."));
       transaction.oncomplete = resolve;
       transaction.onerror = () => reject(transaction.error || new Error("Couldn't update the activity label."));
       transaction.onabort = () => reject(transaction.error || new Error("Couldn't update the activity label."));
     });
+    queueCloudSync();
   }
 
   function formatDate(timestamp) {
@@ -1000,54 +1370,51 @@
     return recorder;
   }
 
-  function startRecording() {
-    state.recordingMode = elements.recording_mode.value;
-    if (state.recordingMode !== "continuous") return;
-    startContinuousSegment();
+  function startRecording(camera) {
+    camera.recordingMode = elements.recording_mode.value;
+    if (camera.recordingMode === "continuous") startContinuousSegment(camera);
   }
 
-  function startContinuousSegment() {
-    if (!state.stream || state.recordingMode !== "continuous") return;
+  function startContinuousSegment(camera) {
+    if (!state.cameras.includes(camera) || camera.stopping || camera.recordingMode !== "continuous") return;
     try {
-      state.continuousChunks = [];
-      state.continuousRecorder = createRecorder(state.stream, (chunk) => {
-        state.continuousChunks.push(chunk);
+      camera.continuousChunks = [];
+      camera.continuousRecorder = createRecorder(camera.stream, (chunk) => {
+        camera.continuousChunks.push(chunk);
       });
-      state.continuousRecorder.start(1000);
-      state.continuousTimer = window.setTimeout(async () => {
+      camera.continuousRecorder.start(1000);
+      camera.continuousTimer = window.setTimeout(async () => {
         try {
-          await finishContinuousSegment();
-          startContinuousSegment();
+          await finishContinuousSegment(camera);
+          startContinuousSegment(camera);
         } catch (error) {
-          showToast(`Continuous recording paused: ${error.message}`, true);
+          showToast(`${camera.label}: continuous recording paused: ${error.message}`, true);
         }
       }, 10 * 60 * 1000);
     } catch (error) {
-      state.recordingMode = "off";
-      elements.recording_mode.value = "off";
-      showToast(`Couldn't start continuous recording: ${error.message}`, true);
+      showToast(`${camera.label}: couldn't start continuous recording: ${error.message}`, true);
     }
   }
 
-  function startEventRecording() {
-    if (state.recordingMode !== "events" || state.eventRecorder) return;
+  function startEventRecording(camera) {
+    if (camera.recordingMode !== "events" || camera.eventRecorder) return;
     try {
-      state.eventChunks = [];
-      state.eventRecorder = createRecorder(state.stream, (chunk) => {
-        state.eventChunks.push(chunk);
+      camera.eventChunks = [];
+      camera.eventRecorder = createRecorder(camera.stream, (chunk) => {
+        camera.eventChunks.push(chunk);
       });
-      state.eventRecorder.start(1000);
+      camera.eventRecorder.start(1000);
     } catch (error) {
-      showToast(`Motion detection is running, but event recording couldn't start: ${error.message}`, true);
+      showToast(`${camera.label}: motion detection is running, but event recording couldn't start: ${error.message}`, true);
     }
   }
 
-  async function stopEventRecording() {
-    const recorder = state.eventRecorder;
+  async function stopEventRecording(camera) {
+    const recorder = camera.eventRecorder;
     if (!recorder) return null;
-    const chunks = state.eventChunks;
-    state.eventRecorder = null;
-    state.eventChunks = [];
+    const chunks = camera.eventChunks;
+    camera.eventRecorder = null;
+    camera.eventChunks = [];
     if (recorder.state !== "inactive") {
       await new Promise((resolve, reject) => {
         recorder.addEventListener("stop", resolve, { once: true });
@@ -1058,21 +1425,21 @@
     const clip = new Blob(chunks, { type: recorder.mimeType || "video/webm" });
     if (clip.size > 0 && clip.size <= 25 * 1024 * 1024) return clip;
     if (clip.size > 25 * 1024 * 1024) {
-      showToast("This event clip exceeded the 25 MB local storage limit and was not saved.", true);
+      showToast(`${camera.label}: event clip exceeded the 25 MB local storage limit and was not saved.`, true);
     }
     return null;
   }
 
-  async function finishContinuousSegment() {
-    if (state.continuousTimer !== null) {
-      window.clearTimeout(state.continuousTimer);
-      state.continuousTimer = null;
+  async function finishContinuousSegment(camera) {
+    if (camera.continuousTimer !== null) {
+      window.clearTimeout(camera.continuousTimer);
+      camera.continuousTimer = null;
     }
-    const recorder = state.continuousRecorder;
+    const recorder = camera.continuousRecorder;
     if (!recorder) return;
-    const chunks = state.continuousChunks;
-    state.continuousRecorder = null;
-    state.continuousChunks = [];
+    const chunks = camera.continuousChunks;
+    camera.continuousRecorder = null;
+    camera.continuousChunks = [];
     if (recorder.state !== "inactive") {
       await new Promise((resolve, reject) => {
         recorder.addEventListener("stop", resolve, { once: true });
@@ -1083,33 +1450,185 @@
     const clip = new Blob(chunks, { type: recorder.mimeType || "video/webm" });
     if (clip.size > 0) {
       await saveEvent({
-        title: "Continuous camera recording",
+        title: `Continuous recording · ${camera.label}`,
         category: "Recording",
         source: "camera-recording",
+        cameraId: camera.id,
+        cameraLabel: camera.label,
         samples: 0,
-        report: `Continuous camera recording · ${formatBytes(clip.size)} · ${formatDate(Date.now())}. Saved only on this device.`,
+        report: `Continuous camera recording from ${camera.label} · ${formatBytes(clip.size)} · ${formatDate(Date.now())}. Saved only on this device.`,
         clip,
         createdAt: Date.now(),
       });
     }
   }
 
-  async function stopRecording() {
+  async function stopRecording(camera) {
     try {
-      await finishContinuousSegment();
+      await finishContinuousSegment(camera);
     } catch (error) {
-      showToast(`Couldn't save continuous recording: ${error.message}`, true);
+      showToast(`${camera.label}: couldn't save continuous recording: ${error.message}`, true);
     }
-    await stopEventRecording();
+    await stopEventRecording(camera);
+  }
+
+  function cameraErrorMessage(error) {
+    if (error.name === "NotAllowedError" || error.name === "SecurityError") {
+      return "Camera permission is blocked. Allow camera access in your browser or device settings.";
+    }
+    if (error.name === "NotFoundError" || error.name === "OverconstrainedError") {
+      return "That camera is unavailable. Choose another connected camera.";
+    }
+    if (error.name === "NotReadableError" || error.name === "AbortError") {
+      return "The camera couldn't start. It may be in use by another app or the device may not support another active camera.";
+    }
+    return error.message || "Couldn't start the camera.";
+  }
+
+  function renderCameraState(message) {
+    const hasCameras = state.cameras.length > 0;
+    elements.camera_controls.hidden = !hasCameras;
+    elements.camera_grid.hidden = !hasCameras;
+    elements.live_badge.hidden = !hasCameras;
+    elements.stop_camera.hidden = !hasCameras;
+    elements.stop_camera.textContent = "Stop all cameras";
+    elements.stage_empty.hidden = hasCameras || Boolean(state.selectedFile);
+    elements.preview.hidden = hasCameras || !state.selectedFile;
+    elements.region_layer.hidden = !state.selectedFile || !state.regions.length;
+    if (message) {
+      elements.media_status.textContent = message;
+    } else if (hasCameras) {
+      elements.media_status.textContent =
+        `Monitoring ${state.cameras.length} camera${state.cameras.length === 1 ? "" : "s"} · recordings stay on this device`;
+    }
+  }
+
+  async function refreshAvailableCameras() {
+    elements.camera_device.replaceChildren();
+    try {
+      const devices = await navigator.mediaDevices.enumerateDevices();
+      const activeIds = new Set(state.cameras.map((camera) => camera.deviceId).filter(Boolean));
+      const available = devices.filter((device) =>
+        device.kind === "videoinput" && device.deviceId && !activeIds.has(device.deviceId),
+      );
+      for (const [index, device] of available.entries()) {
+        const option = document.createElement("option");
+        option.value = device.deviceId;
+        option.textContent = device.label || `Camera ${index + 1}`;
+        elements.camera_device.append(option);
+      }
+      if (available.length === 0) {
+        const option = document.createElement("option");
+        option.value = "";
+        option.textContent = "No additional cameras available";
+        elements.camera_device.append(option);
+      }
+      elements.add_camera.disabled = available.length === 0;
+    } catch (error) {
+      elements.add_camera.disabled = true;
+      showToast(`Couldn't list available cameras: ${error.message}`, true);
+    }
+  }
+
+  async function startCameraSession(stream) {
+    const track = stream.getVideoTracks()[0];
+    if (!track) {
+      for (const item of stream.getTracks()) item.stop();
+      throw new Error("The selected device did not provide a video track.");
+    }
+    const settings = track.getSettings();
+    const deviceId = settings.deviceId || "";
+    if (deviceId && state.cameras.some((camera) => camera.deviceId === deviceId)) {
+      for (const item of stream.getTracks()) item.stop();
+      throw new Error("That camera is already being monitored.");
+    }
+
+    const camera = {
+      id: crypto.randomUUID(),
+      deviceId,
+      label: track.label || `Camera ${state.cameras.length + 1}`,
+      stream,
+      previousFrame: null,
+      processing: false,
+      processingDone: null,
+      motionWindow: [],
+      motion: null,
+      lastMotionAt: Date.now(),
+      lastQuietReportAt: 0,
+      timer: null,
+      continuousTimer: null,
+      eventRecorder: null,
+      eventChunks: [],
+      continuousRecorder: null,
+      continuousChunks: [],
+      stopping: false,
+    };
+    const card = document.createElement("article");
+    card.className = "camera-card";
+    const video = document.createElement("video");
+    video.autoplay = true;
+    video.muted = true;
+    video.playsInline = true;
+    video.setAttribute("aria-label", `Live preview from ${camera.label}`);
+    const footer = document.createElement("div");
+    footer.className = "camera-card-footer";
+    const status = document.createElement("span");
+    status.textContent = "Starting camera…";
+    const stopButton = document.createElement("button");
+    stopButton.type = "button";
+    stopButton.className = "button button-stop";
+    stopButton.textContent = "Stop";
+    stopButton.setAttribute("aria-label", `Stop monitoring ${camera.label}`);
+    stopButton.addEventListener("click", async () => {
+      await stopCameraSession(camera);
+      showToast(`${camera.label} monitoring stopped.`);
+    });
+    footer.append(status, stopButton);
+    card.append(video, footer);
+    camera.card = card;
+    camera.video = video;
+    camera.status = status;
+    elements.camera_grid.append(card);
+    video.srcObject = stream;
+
+    try {
+      await video.play();
+    } catch (error) {
+      card.remove();
+      for (const item of stream.getTracks()) item.stop();
+      throw error;
+    }
+
+    state.cameras.push(camera);
+    camera.timer = window.setInterval(() => {
+      void analyzeCameraFrame(camera);
+    }, CAMERA_SAMPLE_MS);
+    track.addEventListener("ended", () => {
+      if (state.cameras.includes(camera)) {
+        void stopCameraSession(camera, `${camera.label} disconnected.`);
+      }
+    }, { once: true });
+    startRecording(camera);
+    renderCameraState();
+    renderRegions();
+    if (track.readyState === "ended") {
+      await stopCameraSession(camera, `${camera.label} disconnected.`);
+      return;
+    }
+    await refreshAvailableCameras();
   }
 
   async function startCamera() {
+    if (state.cameras.length) {
+      showToast("Choose another device below and select Add camera to monitor it too.");
+      return;
+    }
     if (state.analysisController) {
       showToast("Cancel the current video analysis before starting the camera.", true);
       return;
     }
     if (!navigator.mediaDevices || typeof navigator.mediaDevices.getUserMedia !== "function") {
-      showToast("Camera access requires HTTPS or the Windows app. Run the website on localhost or a secure website.", true);
+      showToast("Camera access requires HTTPS, localhost, or the Windows app. Open the hosted app securely or use the desktop app.", true);
       return;
     }
     if (!state.regions.some((region) => region.enabled)) {
@@ -1124,111 +1643,137 @@
         showToast(`Couldn't request notification permission: ${error.message}`, true);
       }
     }
-    await stopCamera();
     if (state.selectedObjectUrl) {
       URL.revokeObjectURL(state.selectedObjectUrl);
       state.selectedObjectUrl = null;
     }
     state.selectedFile = null;
-    state.previousFrame = null;
-    state.lastMotionAt = Date.now();
-    state.lastQuietReportAt = 0;
-    state.cameraMotion = null;
-
+    elements.preview.pause();
+    elements.preview.removeAttribute("src");
     try {
-      state.stream = await navigator.mediaDevices.getUserMedia({
-        video: { facingMode: "environment" },
+      const stream = await navigator.mediaDevices.getUserMedia({
+        video: {
+          facingMode: { ideal: "environment" },
+          width: { ideal: 1280 },
+          height: { ideal: 720 },
+        },
         audio: false,
       });
-      elements.preview.pause();
-      elements.preview.removeAttribute("src");
-      elements.preview.srcObject = state.stream;
-      elements.preview.hidden = false;
-      elements.stage_empty.hidden = true;
-      elements.region_layer.hidden = false;
-      elements.live_badge.hidden = false;
-      elements.stop_camera.hidden = false;
-      elements.media_status.textContent = "Camera is live · watching for movement";
-      await elements.preview.play();
-      state.cameraTimer = window.setInterval(analyzeCameraFrame, CAMERA_SAMPLE_MS);
-      startRecording();
-      elements.media_status.textContent = `Camera is live · ${state.recordingMode === "off"
-        ? "watching without recording"
-        : state.recordingMode === "continuous"
-          ? "continuous recording"
-          : "saving motion event clips"}`;
+      await startCameraSession(stream);
       showToast("Camera is live. Analysis and recordings stay on this device.");
     } catch (error) {
-      await stopCamera();
-      const message = error.name === "NotAllowedError"
-        ? "Camera permission is blocked. Allow camera access in your browser or Windows settings."
-        : error.name === "NotFoundError"
-          ? "No camera was found on this device."
-          : error.message || "Couldn't start the camera.";
-      elements.media_status.textContent = "Camera not connected";
-      showToast(message, true);
+      renderCameraState("Camera not connected");
+      showToast(cameraErrorMessage(error), true);
     }
   }
 
-  async function analyzeCameraFrame() {
-    if (!state.stream || elements.preview.readyState < HTMLMediaElement.HAVE_CURRENT_DATA) return;
+  async function addSelectedCamera() {
+    const deviceId = elements.camera_device.value;
+    if (!deviceId) {
+      showToast("Connect another camera and refresh the page's camera permissions.", true);
+      return;
+    }
+    elements.add_camera.disabled = true;
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({
+        video: {
+          deviceId: { exact: deviceId },
+          width: { ideal: 1280 },
+          height: { ideal: 720 },
+        },
+        audio: false,
+      });
+      await startCameraSession(stream);
+      showToast("Additional camera is live and recording locally.");
+    } catch (error) {
+      showToast(cameraErrorMessage(error), true);
+    } finally {
+      await refreshAvailableCameras();
+    }
+  }
+
+  async function analyzeCameraFrame(camera) {
+    if (!state.cameras.includes(camera) || camera.stopping || camera.processing ||
+      camera.video.readyState < HTMLMediaElement.HAVE_CURRENT_DATA) return;
+    camera.processing = true;
+    let finishProcessing;
+    camera.processingDone = new Promise((resolve) => {
+      finishProcessing = resolve;
+    });
+    let analysisFailed = false;
     try {
       const canvas = document.createElement("canvas");
       canvas.width = GRID_WIDTH;
       canvas.height = GRID_HEIGHT;
-      const current = toLuma(captureFrame(elements.preview, canvas));
-      const regions = changedRegions(state.previousFrame, current);
-      state.previousFrame = current;
+      const current = toLuma(captureFrame(camera.video, canvas));
+      const observedRegions = changedRegions(camera.previousFrame, current);
+      camera.previousFrame = current;
       const now = Date.now();
+      camera.motionWindow.push({ at: now, regions: observedRegions });
+      camera.motionWindow = camera.motionWindow
+        .filter((sample) => now - sample.at <= CAMERA_MOTION_CONFIRMATION_WINDOW_MS)
+        .slice(-CAMERA_MOTION_CONFIRMATION_WINDOW);
+      const motionSamples = camera.motionWindow.filter((sample) => sample.regions.length > 0);
+      const regions = motionSamples.length >= CAMERA_MOTION_CONFIRMATION_SAMPLES
+        ? [...new Set(motionSamples.flatMap((sample) => sample.regions))]
+        : [];
       if (regions.length === 0) {
-        await finishQuietCameraEvent(now);
-        await reportQuietPeriod(now);
+        camera.status.textContent = "Watching for movement";
+        await finishQuietCameraEvent(camera, now);
+        await reportQuietPeriod(camera, now);
         return;
       }
-      if (state.cameraMotion && now - state.cameraMotion.lastMotionAt > CAMERA_EVENT_GAP_MS) {
-        await saveCameraMotionEvent(state.cameraMotion);
-        state.cameraMotion = null;
+      if (camera.motion && now - camera.motion.lastMotionAt > CAMERA_EVENT_GAP_MS) {
+        await saveCameraMotionEvent(camera, camera.motion);
+        camera.motion = null;
       }
-      if (!state.cameraMotion) {
-        state.cameraMotion = {
+      if (!camera.motion) {
+        camera.motion = {
           startAt: now,
           lastMotionAt: now,
           samples: 0,
           regions: new Set(),
           thumbnail: thumbnailFromCanvas(canvas),
         };
-        startEventRecording();
+        startEventRecording(camera);
       }
-      state.cameraMotion.lastMotionAt = now;
-      state.cameraMotion.samples++;
-      regions.forEach((region) => state.cameraMotion.regions.add(region));
-      state.lastMotionAt = now;
-      state.lastQuietReportAt = 0;
-      elements.media_status.textContent =
-        `Movement detected · ${[...state.cameraMotion.regions].join(", ")}`;
+      camera.motion.lastMotionAt = now;
+      camera.motion.samples++;
+      regions.forEach((region) => camera.motion.regions.add(region));
+      camera.lastMotionAt = now;
+      camera.lastQuietReportAt = 0;
+      camera.status.textContent = `Movement · ${[...camera.motion.regions].join(", ")}`;
+      elements.media_status.textContent = `${camera.label} · movement detected`;
     } catch (error) {
-      await stopCamera();
-      elements.media_status.textContent = "Camera analysis stopped";
-      showToast(`Camera analysis failed: ${error.message || "unknown error"}`, true);
+      camera.status.textContent = "Camera analysis stopped";
+      showToast(`${camera.label}: camera analysis failed: ${error.message || "unknown error"}`, true);
+      analysisFailed = true;
+    } finally {
+      camera.processing = false;
+      camera.processingDone = null;
+      finishProcessing();
     }
+    if (analysisFailed) await stopCameraSession(camera);
   }
 
-  async function finishQuietCameraEvent(now) {
-    if (!state.cameraMotion || now - state.cameraMotion.lastMotionAt < CAMERA_EVENT_GAP_MS) return;
-    const motion = state.cameraMotion;
-    state.cameraMotion = null;
-    await saveCameraMotionEvent(motion);
+  async function finishQuietCameraEvent(camera, now) {
+    if (!camera.motion || now - camera.motion.lastMotionAt < CAMERA_EVENT_GAP_MS) return;
+    const motion = camera.motion;
+    camera.motion = null;
+    await saveCameraMotionEvent(camera, motion);
   }
 
-  async function saveCameraMotionEvent(motion) {
+  async function saveCameraMotionEvent(camera, motion) {
     const regions = [...motion.regions];
-    const clip = await stopEventRecording();
+    const clip = await stopEventRecording(camera);
     const durationSeconds = Math.max(0, Math.round((motion.lastMotionAt - motion.startAt) / 1000));
-    const report = `Motion was detected ${motion.samples} times over ${formatDuration(durationSeconds)} in ${regions.join(", ") || "enabled regions"} (${formatDate(motion.startAt)}–${formatDate(motion.lastMotionAt)}).`;
+    const report = `Motion was detected ${motion.samples} times over ${formatDuration(durationSeconds)} in ${regions.join(", ") || "enabled regions"} on ${camera.label} (${formatDate(motion.startAt)}–${formatDate(motion.lastMotionAt)}).`;
     await saveEvent({
-      title: "Live camera motion",
+      title: `Live camera motion · ${camera.label}`,
       category: categoryForMotion(),
       source: "camera",
+      cameraId: camera.id,
+      cameraLabel: camera.label,
       samples: motion.samples,
       regions,
       report,
@@ -1239,73 +1784,78 @@
     if (elements.notifications_enabled.checked && "Notification" in window &&
       Notification.permission === "granted") {
       new Notification("Motion Organizer: movement detected", {
-        body: `${regions.join(", ") || "Enabled regions"} · ${formatDate(motion.startAt)}`,
-        tag: "motion-organizer-motion",
+        body: `${camera.label} · ${regions.join(", ") || "Enabled regions"} · ${formatDate(motion.startAt)}`,
+        tag: `motion-organizer-motion-${camera.id}`,
       });
     }
-    elements.media_status.textContent = `Movement report saved · ${regions.join(", ")}`;
+    camera.status.textContent = "Movement report saved";
+    elements.media_status.textContent = `${camera.label} · movement report saved`;
   }
 
-  async function reportQuietPeriod(now) {
+  async function reportQuietPeriod(camera, now) {
     const quietDuration = Number(elements.quiet_period.value) * 1000;
-    if (!Number.isFinite(quietDuration) || now - state.lastMotionAt < quietDuration ||
-      (state.lastQuietReportAt && now - state.lastQuietReportAt < quietDuration)) {
+    if (!Number.isFinite(quietDuration) || now - camera.lastMotionAt < quietDuration ||
+      (camera.lastQuietReportAt && now - camera.lastQuietReportAt < quietDuration)) {
       return;
     }
     const end = now;
-    const start = state.lastMotionAt;
-    state.lastQuietReportAt = now;
+    const start = camera.lastMotionAt;
+    camera.lastQuietReportAt = now;
     await saveEvent({
-      title: "Quiet period",
+      title: `Quiet period · ${camera.label}`,
       category: "No motion",
       source: "camera",
+      cameraId: camera.id,
+      cameraLabel: camera.label,
       samples: 0,
       regions: state.regions.filter((region) => region.enabled).map((region) => region.name),
-      report: `No motion was detected in enabled regions from ${formatDate(start)} to ${formatDate(end)}. This report describes sampled frames only.`,
+      report: `No motion was detected by ${camera.label} in enabled regions from ${formatDate(start)} to ${formatDate(end)}. This report describes sampled frames only.`,
       createdAt: end,
     });
-    elements.media_status.textContent = "No motion detected in enabled regions";
+    camera.status.textContent = "No motion detected";
   }
 
-  async function stopCamera() {
-    if (state.cameraTimer !== null) {
-      window.clearInterval(state.cameraTimer);
-      state.cameraTimer = null;
+  async function stopCameraSession(camera, message) {
+    if (camera.stopping) return;
+    camera.stopping = true;
+    if (camera.timer !== null) {
+      window.clearInterval(camera.timer);
+      camera.timer = null;
     }
-    if (state.cameraMotion) {
-      const motion = state.cameraMotion;
-      state.cameraMotion = null;
+    if (camera.processingDone) await camera.processingDone;
+    if (camera.motion) {
+      const motion = camera.motion;
+      camera.motion = null;
       try {
-        await saveCameraMotionEvent(motion);
+        await saveCameraMotionEvent(camera, motion);
       } catch (error) {
-        showToast(`Couldn't save the final motion report: ${error.message}`, true);
+        showToast(`${camera.label}: couldn't save the final motion report: ${error.message}`, true);
       }
     }
     try {
-      await stopRecording();
+      await stopRecording(camera);
     } catch (error) {
-      showToast(`Couldn't finish the event recording: ${error.message}`, true);
+      showToast(`${camera.label}: couldn't finish recording: ${error.message}`, true);
+    } finally {
+      for (const track of camera.stream.getTracks()) track.stop();
+      camera.video.pause();
+      camera.video.srcObject = null;
+      camera.card.remove();
+      state.cameras = state.cameras.filter((active) => active !== camera);
+      renderCameraState(message);
+      renderRegions();
+      if (state.cameras.length) await refreshAvailableCameras();
     }
-    if (state.stream) {
-      for (const track of state.stream.getTracks()) track.stop();
-      state.stream = null;
+  }
+
+  async function stopCamera() {
+    for (const camera of [...state.cameras]) {
+      await stopCameraSession(camera);
     }
-    state.previousFrame = null;
-    if (elements.preview.srcObject) {
-      elements.preview.pause();
-      elements.preview.srcObject = null;
-      elements.preview.removeAttribute("src");
-      elements.preview.hidden = true;
-    }
-    elements.live_badge.hidden = true;
-    elements.region_layer.hidden = !state.selectedFile;
-    elements.stop_camera.hidden = true;
+    renderCameraState();
     if (state.selectedFile && state.selectedObjectUrl) {
       elements.preview.src = state.selectedObjectUrl;
       elements.preview.hidden = false;
-    } else {
-      elements.stage_empty.hidden = false;
-      elements.preview.hidden = true;
     }
   }
 
@@ -1342,8 +1892,60 @@
   }
 
   function setupEvents() {
-    window.addEventListener("online", renderConnectionStatus);
+    window.addEventListener("online", () => {
+      renderConnectionStatus();
+      queueCloudSync();
+    });
     window.addEventListener("offline", renderConnectionStatus);
+    elements.cloud_auth_form.addEventListener("submit", async (event) => {
+      event.preventDefault();
+      try {
+        await authenticateCloudUser(
+          elements.cloud_email.value.trim(),
+          elements.cloud_password.value,
+        );
+        elements.cloud_password.value = "";
+      } catch (error) {
+        showToast(`Couldn't sign in: ${error.message}`, true);
+      } finally {
+        elements.cloud_password.value = "";
+      }
+    });
+    elements.cloud_sign_up.addEventListener("click", async () => {
+      if (!elements.cloud_auth_form.reportValidity()) return;
+      try {
+        await authenticateCloudUser(
+          elements.cloud_email.value.trim(),
+          elements.cloud_password.value,
+          true,
+        );
+        elements.cloud_password.value = "";
+      } catch (error) {
+        showToast(`Couldn't create your account: ${error.message}`, true);
+      } finally {
+        elements.cloud_password.value = "";
+      }
+    });
+    elements.sync_now.addEventListener("click", () => {
+      syncCloudReports().catch((error) => {
+        showToast(`Cloud sync failed: ${error.message}`, true);
+      });
+    });
+    elements.cloud_sign_out.addEventListener("click", async () => {
+      try {
+        if (state.cloudSession) {
+          await supabaseRequest("/auth/v1/logout", {
+            method: "POST",
+            accessToken: await cloudAccessToken(),
+          });
+        }
+      } catch (error) {
+        console.warn("Could not revoke the cloud session remotely.", error);
+      } finally {
+        clearCloudSession();
+        showToast("Signed out. Reports remain saved on this device.");
+      }
+    });
     elements.export_backup.addEventListener("click", exportReports);
     elements.import_backup.addEventListener("click", () => elements.backup_input.click());
     elements.backup_input.addEventListener("change", async () => {
@@ -1362,9 +1964,10 @@
       }
     });
     elements.start_camera.addEventListener("click", startCamera);
-    elements.stop_camera.addEventListener("click", () => {
-      stopCamera();
-      elements.media_status.textContent = "Live camera stopped";
+    elements.add_camera.addEventListener("click", addSelectedCamera);
+    elements.stop_camera.addEventListener("click", async () => {
+      await stopCamera();
+      elements.media_status.textContent = "Live cameras stopped";
       showToast("Camera monitoring stopped.");
     });
     elements.cancel_analysis.addEventListener("click", () => {
@@ -1419,15 +2022,19 @@
         window.confirm("Delete all saved activity from this device? This cannot be undone.");
       if (!approved) return;
       try {
-        await transact("readwrite", (store) => store.clear());
+        const allEvents = await transact("readonly", (store) => store.getAll());
+        for (const event of allEvents) {
+          await transact("readwrite", (store) => store.put(makeEventTombstone(event)));
+        }
         await loadResults();
+        queueCloudSync();
         showToast("All saved activity has been deleted.");
       } catch (error) {
         showToast(`Couldn't clear saved activity: ${error.message}`, true);
       }
     });
     elements.preview.addEventListener("error", () => {
-      if (!state.stream && state.selectedFile) {
+      if (!state.cameras.length && state.selectedFile) {
         elements.media_status.textContent = "Video preview could not be played";
       }
     });
@@ -1435,6 +2042,7 @@
 
   async function initialize() {
     collectElements();
+    state.cloudSession = loadCloudSession();
     elements.platform_label.textContent = window.motionOrganizer?.isDesktop
       ? "WINDOWS EDITION"
       : "WEB EDITION";
@@ -1451,6 +2059,7 @@
     updateCategory();
     await loadResults();
     setupEvents();
+    queueCloudSync();
   }
 
   window.addEventListener("DOMContentLoaded", () => {

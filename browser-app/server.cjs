@@ -5,6 +5,7 @@ const fs = require("node:fs");
 const http = require("node:http");
 const path = require("node:path");
 const { pathToFileURL } = require("node:url");
+const { getSupabaseConfig } = require("../scripts/supabase-config.cjs");
 
 const CONTENT_TYPES = new Map([
   [".html", "text/html; charset=utf-8"],
@@ -14,19 +15,23 @@ const CONTENT_TYPES = new Map([
   [".webmanifest", "application/manifest+json"],
 ]);
 
-const SECURITY_HEADERS = {
+function securityHeaders({ url }) {
+  return {
   "Cache-Control": "no-cache",
-  "Content-Security-Policy": "default-src 'self'; connect-src 'self'; img-src 'self' data: blob:; media-src 'self' blob:; style-src 'self'; script-src 'self'; font-src 'self'; object-src 'none'; base-uri 'self'; frame-ancestors 'none'",
+  "Content-Security-Policy": `default-src 'self'; connect-src 'self'${url ? ` ${url}` : ""}; img-src 'self' data: blob:; media-src 'self' blob:; style-src 'self'; script-src 'self'; font-src 'self'; object-src 'none'; base-uri 'self'; frame-ancestors 'none'`,
   "X-Content-Type-Options": "nosniff",
   "Referrer-Policy": "no-referrer",
   "Cross-Origin-Resource-Policy": "same-origin",
-};
+  };
+}
 
 function createServer() {
   const webRoot = __dirname;
+  const config = getSupabaseConfig();
+  const headers = securityHeaders(config);
   return http.createServer((request, response) => {
     if (request.method !== "GET" && request.method !== "HEAD") {
-      response.writeHead(405, { Allow: "GET, HEAD", ...SECURITY_HEADERS });
+      response.writeHead(405, { Allow: "GET, HEAD", ...headers });
       response.end();
       return;
     }
@@ -35,7 +40,7 @@ function createServer() {
     try {
       pathname = decodeURIComponent(new URL(request.url, "http://127.0.0.1").pathname);
     } catch (error) {
-      response.writeHead(400, SECURITY_HEADERS);
+      response.writeHead(400, headers);
       response.end("Bad request");
       return;
     }
@@ -46,28 +51,37 @@ function createServer() {
         fileName !== "app.js" &&
         fileName !== "manifest.webmanifest" &&
         fileName !== "icon.svg" &&
-        fileName !== "sw.js") {
-      response.writeHead(404, SECURITY_HEADERS);
+        fileName !== "sw.js" &&
+        fileName !== "supabase-config.js") {
+      response.writeHead(404, headers);
       response.end("Not found");
       return;
     }
 
+    const configScript = fileName === "supabase-config.js"
+      ? Buffer.from(`"use strict";\n\nwindow.motionOrganizerSupabaseConfig = Object.freeze(${JSON.stringify(config)});\n`)
+      : null;
     const filePath = path.join(webRoot, fileName);
-    fs.readFile(filePath, (error, content) => {
+    const sendContent = (error, content) => {
       if (error) {
         console.error(`Unable to serve ${fileName}:`, error);
-        response.writeHead(500, SECURITY_HEADERS);
+        response.writeHead(500, headers);
         response.end("Could not load the app.");
         return;
       }
 
       response.writeHead(200, {
-        ...SECURITY_HEADERS,
+        ...headers,
         "Content-Type": CONTENT_TYPES.get(path.extname(fileName)) || "application/octet-stream",
         "Content-Length": content.length,
       });
       response.end(request.method === "HEAD" ? undefined : content);
-    });
+    };
+    if (configScript) {
+      sendContent(null, configScript);
+    } else {
+      fs.readFile(filePath, sendContent);
+    }
   });
 }
 
